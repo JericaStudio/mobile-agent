@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Jerica</string>
+    <string name="accessibility_label">Jerica 屏幕操控</string>
+    <string name="accessibility_summary">允许 Jerica 读取屏幕内容并模拟点击、滑动和输入，以完成你交给它的手机任务。</string>
+    <string name="accessibility_description">开启后，Jerica 可以查看当前应用的界面元素，并执行点击、长按、滑动、输入文字和返回等操作。所有推理与操作都在本机完成。</string>
+</resources>

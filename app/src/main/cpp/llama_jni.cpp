@@ -1,0 +1,545 @@
+// JNI bridge between Jerica's Kotlin model runtime and llama.cpp.
+// One native session owns one model + one context and supports prefix-cached,
+// stateless chat completion.
+
+#include <jni.h>
+#include <android/log.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "llama.h"
+
+#define TAG "JericaLlama"
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
+#define LOGW(...) __android_log_print(ANDROID_LOG_WARN, TAG, __VA_ARGS__)
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
+
+namespace {
+
+std::atomic<bool> g_backend_initialized{false};
+
+void android_log_callback(enum ggml_log_level level, const char * text, void * /*user_data*/) {
+    if (!text) return;
+    int prio = ANDROID_LOG_DEBUG;
+    if (level == GGML_LOG_LEVEL_ERROR) prio = ANDROID_LOG_ERROR;
+    else if (level == GGML_LOG_LEVEL_WARN) prio = ANDROID_LOG_WARN;
+    else if (level == GGML_LOG_LEVEL_INFO) prio = ANDROID_LOG_INFO;
+    __android_log_write(prio, TAG, text);
+}
+
+struct JericaSession {
+    llama_model * model = nullptr;
+    llama_context * ctx = nullptr;
+    const llama_vocab * vocab = nullptr;
+    int n_ctx = 0;
+    int n_batch = 0;
+    int n_threads = 0;
+    int n_vocab = 0;
+    std::vector<llama_token> cached_prompt;
+    std::atomic<bool> cancel{false};
+    std::mutex mutex;
+};
+
+// ---------------------------------------------------------------------------
+// UTF-8 <-> UTF-16 helpers. JNI's "UTF" strings use Modified UTF-8, while
+// llama.cpp and Android's UI use standard UTF-8, so we never pass raw bytes
+// through NewStringUTF / GetStringUTFChars.
+// ---------------------------------------------------------------------------
+
+void append_utf8_from_codepoint(std::string & out, uint32_t cp) {
+    if (cp <= 0x7F) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp <= 0x7FF) {
+        out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp <= 0xFFFF) {
+        out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else {
+        out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    }
+}
+
+std::string jstring_to_utf8(JNIEnv * env, jstring jstr) {
+    if (jstr == nullptr) return {};
+    const jsize len = env->GetStringLength(jstr);
+    const jchar * chars = env->GetStringChars(jstr, nullptr);
+    if (chars == nullptr) return {};
+    std::string out;
+    out.reserve(static_cast<size_t>(len) * 3);
+    for (jsize i = 0; i < len; ++i) {
+        uint32_t c = chars[i];
+        if (c >= 0xD800 && c <= 0xDBFF && i + 1 < len) {
+            uint32_t low = chars[i + 1];
+            if (low >= 0xDC00 && low <= 0xDFFF) {
+                c = 0x10000 + ((c - 0xD800) << 10) + (low - 0xDC00);
+                ++i;
+            } else {
+                c = 0xFFFD;
+            }
+        } else if (c >= 0xD800 && c <= 0xDFFF) {
+            c = 0xFFFD;
+        }
+        append_utf8_from_codepoint(out, c);
+    }
+    env->ReleaseStringChars(jstr, chars);
+    return out;
+}
+
+jstring utf8_to_jstring(JNIEnv * env, const char * data, size_t len) {
+    std::u16string out;
+    out.reserve(len);
+    size_t i = 0;
+    while (i < len) {
+        unsigned char c = static_cast<unsigned char>(data[i]);
+        uint32_t cp = 0;
+        size_t need = 0;
+        if (c < 0x80) { cp = c; need = 0; }
+        else if ((c & 0xE0) == 0xC0) { cp = c & 0x1F; need = 1; }
+        else if ((c & 0xF0) == 0xE0) { cp = c & 0x0F; need = 2; }
+        else if ((c & 0xF8) == 0xF0) { cp = c & 0x07; need = 3; }
+        else { out.push_back(0xFFFD); ++i; continue; }
+
+        if (need > 0 && i + need >= len) {
+            // Incomplete multi-byte sequence at the end of the buffer.
+            out.push_back(0xFFFD);
+            break;
+        }
+        bool ok = true;
+        for (size_t k = 1; k <= need; ++k) {
+            unsigned char cc = static_cast<unsigned char>(data[i + k]);
+            if ((cc & 0xC0) != 0x80) { ok = false; break; }
+            cp = (cp << 6) | (cc & 0x3F);
+        }
+        if (!ok) { out.push_back(0xFFFD); ++i; continue; }
+        i += need + 1;
+
+        if (cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+            out.push_back(0xFFFD);
+        } else if (cp <= 0xFFFF) {
+            out.push_back(static_cast<char16_t>(cp));
+        } else {
+            cp -= 0x10000;
+            out.push_back(static_cast<char16_t>(0xD800 + (cp >> 10)));
+            out.push_back(static_cast<char16_t>(0xDC00 + (cp & 0x3FF)));
+        }
+    }
+    return env->NewString(reinterpret_cast<const jchar *>(out.data()), static_cast<jsize>(out.size()));
+}
+
+jstring utf8_to_jstring(JNIEnv * env, const std::string & s) {
+    return utf8_to_jstring(env, s.data(), s.size());
+}
+
+size_t utf8_complete_prefix(const std::string & s) {
+    size_t i = 0, last = 0;
+    while (i < s.size()) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        size_t len = 1;
+        if ((c & 0xE0) == 0xC0) len = 2;
+        else if ((c & 0xF0) == 0xE0) len = 3;
+        else if ((c & 0xF8) == 0xF0) len = 4;
+        if (i + len > s.size()) break; // incomplete tail: keep buffering
+        bool valid = true;
+        for (size_t k = 1; k < len; ++k) {
+            if ((static_cast<unsigned char>(s[i + k]) & 0xC0) != 0x80) { valid = false; break; }
+        }
+        if (!valid) { i += 1; last = i; continue; }
+        i += len;
+        last = i;
+    }
+    return last;
+}
+
+void throw_illegal_state(JNIEnv * env, const std::string & message) {
+    jclass cls = env->FindClass("java/lang/IllegalStateException");
+    if (cls != nullptr) {
+        env->ThrowNew(cls, message.c_str());
+        env->DeleteLocalRef(cls);
+    }
+}
+
+std::vector<llama_token> tokenize_text(
+        const llama_vocab * vocab,
+        const std::string & text,
+        bool add_special,
+        bool parse_special) {
+    std::vector<llama_token> tokens;
+    if (text.empty()) return tokens;
+    int32_t cap = static_cast<int32_t>(text.size()) + 16;
+    tokens.resize(static_cast<size_t>(cap));
+    int32_t n = llama_tokenize(
+            vocab, text.data(), static_cast<int32_t>(text.size()),
+            tokens.data(), cap, add_special, parse_special);
+    if (n < 0) {
+        cap = -n;
+        tokens.resize(static_cast<size_t>(cap));
+        n = llama_tokenize(
+                vocab, text.data(), static_cast<int32_t>(text.size()),
+                tokens.data(), cap, add_special, parse_special);
+    }
+    if (n < 0) {
+        tokens.clear();
+        return tokens;
+    }
+    tokens.resize(static_cast<size_t>(n));
+    return tokens;
+}
+
+bool session_abort_callback(void * data) {
+    auto * session = static_cast<JericaSession *>(data);
+    return session != nullptr && session->cancel.load(std::memory_order_relaxed);
+}
+
+} // namespace
+
+extern "C" {
+
+JNIEXPORT void JNICALL
+Java_com_jerica_agent_model_LlamaNative_nativeBackendInit(JNIEnv *, jobject) {
+    if (!g_backend_initialized.exchange(true)) {
+        llama_log_set(android_log_callback, nullptr);
+        llama_backend_init();
+        LOGI("llama.cpp backend initialised: %s", llama_print_system_info());
+    }
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_jerica_agent_model_LlamaNative_nativeLoadModel(
+        JNIEnv * env,
+        jobject,
+        jstring jpath,
+        jint n_ctx,
+        jint n_threads,
+        jint n_batch,
+        jboolean use_mmap,
+        jboolean use_mlock) {
+    const std::string path = jstring_to_utf8(env, jpath);
+    auto session = std::make_unique<JericaSession>();
+    session->n_ctx = std::max(512, static_cast<int>(n_ctx));
+    session->n_threads = std::max(1, static_cast<int>(n_threads));
+    session->n_batch = std::max(32, std::min(static_cast<int>(n_batch), session->n_ctx));
+
+    llama_model_params model_params = llama_model_default_params();
+    model_params.n_gpu_layers = 0;
+    model_params.use_mmap = use_mmap == JNI_TRUE;
+    model_params.use_mlock = use_mlock == JNI_TRUE;
+    model_params.check_tensors = false;
+
+    LOGI("Loading model %s (n_ctx=%d, threads=%d, batch=%d, mmap=%d)",
+         path.c_str(), session->n_ctx, session->n_threads, session->n_batch, use_mmap ? 1 : 0);
+    session->model = llama_model_load_from_file(path.c_str(), model_params);
+    if (session->model == nullptr) {
+        throw_illegal_state(env, "无法加载模型文件（文件损坏、格式不支持或内存不足）");
+        return 0;
+    }
+    session->vocab = llama_model_get_vocab(session->model);
+
+    llama_context_params ctx_params = llama_context_default_params();
+    ctx_params.n_ctx = static_cast<uint32_t>(session->n_ctx);
+    ctx_params.n_batch = static_cast<uint32_t>(session->n_batch);
+    ctx_params.n_ubatch = static_cast<uint32_t>(session->n_batch);
+    ctx_params.n_seq_max = 1;
+    ctx_params.n_threads = session->n_threads;
+    ctx_params.n_threads_batch = session->n_threads;
+    ctx_params.no_perf = true;
+    ctx_params.flash_attn = false;
+    ctx_params.abort_callback = session_abort_callback;
+    ctx_params.abort_callback_data = session.get();
+
+    session->ctx = llama_init_from_model(session->model, ctx_params);
+    if (session->ctx == nullptr) {
+        llama_model_free(session->model);
+        throw_illegal_state(env, "无法创建模型上下文（内存不足，请降低上下文长度或使用更小的模型）");
+        return 0;
+    }
+    LOGI("Model ready (n_ctx=%u)", llama_n_ctx(session->ctx));
+    return reinterpret_cast<jlong>(session.release());
+}
+
+JNIEXPORT void JNICALL
+Java_com_jerica_agent_model_LlamaNative_nativeFree(JNIEnv *, jobject, jlong handle) {
+    auto * session = reinterpret_cast<JericaSession *>(handle);
+    if (session == nullptr) return;
+    {
+        std::lock_guard<std::mutex> lock(session->mutex);
+        session->cancel.store(true);
+        if (session->ctx != nullptr) llama_free(session->ctx);
+        if (session->model != nullptr) llama_model_free(session->model);
+        session->ctx = nullptr;
+        session->model = nullptr;
+    }
+    delete session;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_jerica_agent_model_LlamaNative_nativeContextSize(JNIEnv *, jobject, jlong handle) {
+    auto * session = reinterpret_cast<JericaSession *>(handle);
+    if (session == nullptr || session->ctx == nullptr) return 0;
+    return static_cast<jint>(llama_n_ctx(session->ctx));
+}
+
+JNIEXPORT void JNICALL
+Java_com_jerica_agent_model_LlamaNative_nativeCancel(JNIEnv *, jobject, jlong handle) {
+    auto * session = reinterpret_cast<JericaSession *>(handle);
+    if (session != nullptr) session->cancel.store(true);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_jerica_agent_model_LlamaNative_nativeChatTemplate(
+        JNIEnv * env,
+        jobject,
+        jlong handle,
+        jobjectArray jroles,
+        jobjectArray jcontents,
+        jboolean add_assistant) {
+    auto * session = reinterpret_cast<JericaSession *>(handle);
+    if (session == nullptr || session->model == nullptr) return nullptr;
+
+    const char * tmpl = llama_model_chat_template(session->model, nullptr);
+    if (tmpl == nullptr) return nullptr;
+
+    const jsize n = env->GetArrayLength(jroles);
+    if (n <= 0 || n != env->GetArrayLength(jcontents)) return nullptr;
+
+    std::vector<std::string> role_storage;
+    std::vector<std::string> content_storage;
+    role_storage.reserve(static_cast<size_t>(n));
+    content_storage.reserve(static_cast<size_t>(n));
+    for (jsize i = 0; i < n; ++i) {
+        auto jrole = static_cast<jstring>(env->GetObjectArrayElement(jroles, i));
+        auto jcontent = static_cast<jstring>(env->GetObjectArrayElement(jcontents, i));
+        role_storage.push_back(jstring_to_utf8(env, jrole));
+        content_storage.push_back(jstring_to_utf8(env, jcontent));
+        if (jrole) env->DeleteLocalRef(jrole);
+        if (jcontent) env->DeleteLocalRef(jcontent);
+    }
+    std::vector<llama_chat_message> messages(static_cast<size_t>(n));
+    size_t total_chars = 0;
+    for (jsize i = 0; i < n; ++i) {
+        messages[i].role = role_storage[i].c_str();
+        messages[i].content = content_storage[i].c_str();
+        total_chars += role_storage[i].size() + content_storage[i].size();
+    }
+
+    std::vector<char> buffer(total_chars * 2 + 512);
+    int32_t needed = llama_chat_apply_template(
+            tmpl, messages.data(), static_cast<size_t>(n),
+            add_assistant == JNI_TRUE, buffer.data(), static_cast<int32_t>(buffer.size()));
+    if (needed < 0) return nullptr;
+    if (static_cast<size_t>(needed) >= buffer.size()) {
+        buffer.resize(static_cast<size_t>(needed) + 1);
+        needed = llama_chat_apply_template(
+                tmpl, messages.data(), static_cast<size_t>(n),
+                add_assistant == JNI_TRUE, buffer.data(), static_cast<int32_t>(buffer.size()));
+        if (needed < 0) return nullptr;
+    }
+    return utf8_to_jstring(env, buffer.data(), static_cast<size_t>(needed));
+}
+
+JNIEXPORT jint JNICALL
+Java_com_jerica_agent_model_LlamaNative_nativeTokenCount(
+        JNIEnv * env, jobject, jlong handle, jstring jtext,
+        jboolean add_special, jboolean parse_special) {
+    auto * session = reinterpret_cast<JericaSession *>(handle);
+    if (session == nullptr || session->vocab == nullptr) return 0;
+    const std::string text = jstring_to_utf8(env, jtext);
+    auto tokens = tokenize_text(session->vocab, text, add_special == JNI_TRUE, parse_special == JNI_TRUE);
+    return static_cast<jint>(tokens.size());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_jerica_agent_model_LlamaNative_nativeGenerate(
+        JNIEnv * env,
+        jobject,
+        jlong handle,
+        jstring jprompt,
+        jint max_tokens,
+        jfloat temperature,
+        jfloat top_p,
+        jint top_k,
+        jfloat min_p,
+        jfloat repeat_penalty,
+        jint seed,
+        jobject callback) {
+    auto * session = reinterpret_cast<JericaSession *>(handle);
+    if (session == nullptr || session->ctx == nullptr) {
+        throw_illegal_state(env, "模型会话未初始化");
+        return nullptr;
+    }
+
+    std::lock_guard<std::mutex> lock(session->mutex);
+    session->cancel.store(false, std::memory_order_relaxed);
+
+    const std::string prompt = jstring_to_utf8(env, jprompt);
+    std::vector<llama_token> tokens = tokenize_text(session->vocab, prompt, false, true);
+    if (tokens.empty()) {
+        throw_illegal_state(env, "提示词为空");
+        return nullptr;
+    }
+
+    const int n_ctx = static_cast<int>(llama_n_ctx(session->ctx));
+    if (static_cast<int>(tokens.size()) >= n_ctx) {
+        throw_illegal_state(env, "提示词长度 " + std::to_string(tokens.size()) +
+                                 " 超过上下文上限 " + std::to_string(n_ctx));
+        return nullptr;
+    }
+    int max_new = std::min(static_cast<int>(max_tokens), n_ctx - static_cast<int>(tokens.size()));
+    if (max_new <= 0) {
+        throw_illegal_state(env, "上下文已满，无法生成");
+        return nullptr;
+    }
+
+    llama_memory_t mem = llama_get_memory(session->ctx);
+
+    // Reuse the KV cache for the longest common prefix with the previous prompt.
+    size_t common = 0;
+    const size_t shared_limit = std::min(tokens.size(), session->cached_prompt.size());
+    while (common < shared_limit && tokens[common] == session->cached_prompt[common]) {
+        ++common;
+    }
+    if (common >= tokens.size()) {
+        // We still need logits for the last prompt token.
+        common = tokens.size() - 1;
+    }
+    if (common > 0) {
+        if (!llama_memory_seq_rm(mem, 0, static_cast<llama_pos>(common), -1)) {
+            LOGE("seq_rm failed, clearing KV cache");
+            common = 0;
+        }
+    }
+    if (common == 0) {
+        llama_memory_clear(mem, true);
+    }
+    session->cached_prompt.clear();
+
+    llama_batch batch = llama_batch_init(static_cast<int32_t>(session->n_batch), 0, 1);
+    bool prompt_ok = true;
+    for (size_t offset = common; offset < tokens.size();) {
+        if (session->cancel.load(std::memory_order_relaxed)) {
+            prompt_ok = false;
+            break;
+        }
+        const int chunk = static_cast<int>(std::min<size_t>(static_cast<size_t>(session->n_batch), tokens.size() - offset));
+        batch.n_tokens = chunk;
+        for (int j = 0; j < chunk; ++j) {
+            const size_t idx = offset + static_cast<size_t>(j);
+            batch.token[j] = tokens[idx];
+            batch.pos[j] = static_cast<llama_pos>(idx);
+            batch.n_seq_id[j] = 1;
+            batch.seq_id[j][0] = 0;
+            batch.logits[j] = (idx + 1 == tokens.size()) ? 1 : 0;
+        }
+        const int rc = llama_decode(session->ctx, batch);
+        if (rc != 0) {
+            LOGE("llama_decode failed during prompt processing (rc=%d, offset=%zu)", rc, offset);
+            prompt_ok = false;
+            break;
+        }
+        offset += static_cast<size_t>(chunk);
+    }
+    llama_batch_free(batch);
+
+    if (!prompt_ok) {
+        llama_memory_clear(mem, true);
+        return utf8_to_jstring(env, std::string());
+    }
+    session->cached_prompt = tokens;
+
+    llama_sampler_chain_params sampler_params = llama_sampler_chain_default_params();
+    sampler_params.no_perf = true;
+    llama_sampler * chain = llama_sampler_chain_init(sampler_params);
+    if (repeat_penalty > 1.0001f) {
+        llama_sampler_chain_add(chain, llama_sampler_init_penalties(
+                64, repeat_penalty, 0.0f, 0.0f));
+    }
+    if (temperature <= 0.01f) {
+        llama_sampler_chain_add(chain, llama_sampler_init_greedy());
+    } else {
+        llama_sampler_chain_add(chain, llama_sampler_init_top_k(top_k > 0 ? top_k : 40));
+        llama_sampler_chain_add(chain, llama_sampler_init_top_p(top_p > 0.f ? top_p : 0.9f, 1));
+        llama_sampler_chain_add(chain, llama_sampler_init_min_p(min_p > 0.f ? min_p : 0.05f, 1));
+        llama_sampler_chain_add(chain, llama_sampler_init_temp(temperature));
+        llama_sampler_chain_add(chain, llama_sampler_init_dist(static_cast<uint32_t>(seed)));
+    }
+
+    jclass callback_cls = nullptr;
+    jmethodID on_token = nullptr;
+    if (callback != nullptr) {
+        callback_cls = env->GetObjectClass(callback);
+        on_token = env->GetMethodID(callback_cls, "onToken", "(Ljava/lang/String;)V");
+        if (on_token == nullptr) env->ExceptionClear();
+    }
+
+    std::string full;
+    std::string pending;
+
+    auto emit_pending = [&](bool flush_all) -> bool {
+        if (pending.empty()) return true;
+        const size_t complete = flush_all ? pending.size() : utf8_complete_prefix(pending);
+        if (complete == 0) return true;
+        std::string piece = pending.substr(0, complete);
+        pending.erase(0, complete);
+        full += piece;
+        if (on_token != nullptr) {
+            jstring jpiece = utf8_to_jstring(env, piece);
+            env->CallVoidMethod(callback, on_token, jpiece);
+            env->DeleteLocalRef(jpiece);
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+                return false;
+            }
+        }
+        return true;
+    };
+
+    for (int i = 0; i < max_new; ++i) {
+        if (session->cancel.load(std::memory_order_relaxed)) break;
+
+        llama_token id = llama_sampler_sample(chain, session->ctx, -1);
+        if (llama_vocab_is_eog(session->vocab, id)) break;
+        llama_sampler_accept(chain, id);
+
+        char buf[128];
+        int n = llama_token_to_piece(session->vocab, id, buf, sizeof(buf), 0, false);
+        if (n < 0) {
+            n = -n;
+            if (n > 0) {
+                std::vector<char> tmp(static_cast<size_t>(n));
+                int m = llama_token_to_piece(session->vocab, id, tmp.data(), n, 0, false);
+                if (m > 0) pending.append(tmp.data(), static_cast<size_t>(m));
+            }
+        } else if (n > 0) {
+            pending.append(buf, static_cast<size_t>(n));
+        }
+
+        if (!emit_pending(false)) break;
+
+        if (i + 1 >= max_new) break;
+        llama_batch next = llama_batch_get_one(&id, 1);
+        const int rc = llama_decode(session->ctx, next);
+        if (rc != 0) {
+            LOGW("llama_decode failed during generation (rc=%d)", rc);
+            break;
+        }
+    }
+    emit_pending(true);
+
+    if (chain != nullptr) llama_sampler_free(chain);
+    if (callback_cls != nullptr) env->DeleteLocalRef(callback_cls);
+    session->cancel.store(false, std::memory_order_relaxed);
+    return utf8_to_jstring(env, full);
+}
+
+} // extern "C"

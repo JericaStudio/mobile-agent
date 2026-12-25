@@ -1,0 +1,1076 @@
+package com.jerica.agent.agent
+
+import android.accessibilityservice.AccessibilityService
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.SystemClock
+import com.jerica.agent.MainActivity
+import com.jerica.agent.access.AgentAccessibilityService
+import com.jerica.agent.access.OverlayHost
+import com.jerica.agent.access.ScreenSnapshot
+import com.jerica.agent.core.SettingsStore
+import com.jerica.agent.core.TimelineItem
+import com.jerica.agent.core.TimelineKind
+import com.jerica.agent.core.TimelineStore
+import com.jerica.agent.device.ActionResult
+import com.jerica.agent.device.AppRepository
+import com.jerica.agent.model.ChatMessage
+import com.jerica.agent.model.GenerationConfig
+import com.jerica.agent.model.LlamaEngine
+import com.jerica.agent.model.ModelException
+import com.jerica.agent.model.ModelManager
+import com.jerica.agent.service.AgentForegroundService
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonObject
+
+/**
+ * Application-scoped orchestrator that owns the agent loop, the conversation
+ * with the primary model and the "pause and ask the human" handshakes used by
+ * both the Compose UI and the accessibility overlay.
+ */
+class AgentController(
+    context: Context,
+    val settingsStore: SettingsStore,
+    val timeline: TimelineStore,
+    val models: ModelManager,
+    val apps: AppRepository,
+    val secondary: SecondaryService,
+) {
+    private val appContext = context.applicationContext
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    private val _live = MutableStateFlow(AgentUiState())
+    val live: StateFlow<AgentUiState> = _live.asStateFlow()
+
+    /** Only emits when something the floating overlay renders has changed. */
+    val overlay: StateFlow<OverlayUi> = _live
+        .map { it.toOverlayUi() }
+        .distinctUntilChanged()
+        .stateIn(scope, SharingStarted.Eagerly, OverlayUi())
+
+    private val conversation = ArrayList<ChatMessage>()
+    private var job: Job? = null
+    private var confirmDeferred: CompletableDeferred<Boolean>? = null
+    private var questionDeferred: CompletableDeferred<String>? = null
+    private var requestSeq = 0L
+
+    // ---------------------------------------------------------------------
+    // Public controls (called from the UI / overlay / notification)
+    // ---------------------------------------------------------------------
+
+    fun startTask(rawGoal: String) {
+        val goal = rawGoal.trim().take(1000)
+        if (goal.isEmpty()) return
+        if (job?.isActive == true) {
+            notice("任务正在进行中", "请等当前任务结束，或先点击停止按钮。", ok = false)
+            return
+        }
+        val settings = settingsStore.settings.value
+        if (!AgentAccessibilityService.connected.value || AgentAccessibilityService.instance == null) {
+            notice(
+                "尚未开启无障碍服务",
+                "请先点击顶部“设置”或下方按钮开启「Jerica 屏幕操控」，否则 Jerica 无法读取屏幕和执行点击。",
+                ok = false,
+            )
+            return
+        }
+        if (settings.primaryModelPath.isNullOrBlank()) {
+            notice(
+                "尚未导入主模型",
+                "请先在设置中导入主模型 GGUF 文件（推荐 Qwen2.5-3B-Instruct Q4_K_M）。",
+                ok = false,
+            )
+            return
+        }
+
+        // A pending safety self-check (no task running) is superseded by this task.
+        confirmDeferred?.let { if (!it.isCompleted) it.cancel() }
+        confirmDeferred = null
+
+        conversation.clear()
+        _live.value = AgentUiState(
+            running = true,
+            phase = AgentPhase.THINKING,
+            maxSteps = settings.maxSteps,
+            goal = goal,
+            headline = "准备开始…",
+        )
+        timeline.add(TimelineItem(kind = TimelineKind.USER, body = goal))
+        AgentForegroundService.start(appContext)
+
+        job = scope.launch(Dispatchers.Main.immediate) {
+            try {
+                runTask(goal, settings.maxSteps)
+            } catch (e: CancellationException) {
+                finalizeStopped()
+                throw e
+            } catch (t: Throwable) {
+                failTask(t)
+            }
+        }
+    }
+
+    /** Stops the running task as soon as the native decoder lets go. */
+    fun stop() {
+        val j = job
+        if (j == null || !j.isActive) {
+            // No task is running; the only thing that can still be waiting is
+            // the standalone safety self-check panel.
+            val d = confirmDeferred
+            if (d != null && !d.isCompleted) d.cancel()
+            return
+        }
+        if (_live.value.phase == AgentPhase.STOPPING) return
+        _live.update {
+            it.copy(
+                phase = AgentPhase.STOPPING,
+                headline = "正在停止…",
+                pendingConfirm = null,
+                pendingQuestion = null,
+            )
+        }
+        confirmDeferred?.cancel()
+        questionDeferred?.cancel()
+        models.cancelAll()
+        j.cancel()
+    }
+
+    fun respondToQuestion(rawText: String) {
+        val answer = rawText.trim()
+        if (answer.isEmpty()) return
+        val deferred = questionDeferred ?: return
+        val pending = _live.value.pendingQuestion ?: return
+        if (deferred.isCompleted) return
+        _live.update {
+            it.copy(
+                pendingQuestion = null,
+                phase = AgentPhase.THINKING,
+                headline = "已收到你的回答，继续思考…",
+            )
+        }
+        deferred.complete(answer)
+    }
+
+    fun confirmSensitive(requestId: Long, allow: Boolean) {
+        val pending = _live.value.pendingConfirm ?: return
+        val deferred = confirmDeferred ?: return
+        if (pending.id != requestId || deferred.isCompleted) return
+        _live.update {
+            it.copy(
+                pendingConfirm = null,
+                phase = if (allow) AgentPhase.ACTING else AgentPhase.THINKING,
+                headline = if (allow) "已确认，正在执行…" else "已拒绝该操作",
+            )
+        }
+        deferred.complete(allow)
+    }
+
+    /**
+     * Shows the real sensitive-action confirmation panel (floating overlay, or
+     * the in-app dialog when no overlay is available) without executing
+     * anything. Lets the user verify that the safety net is working before
+     * trusting it with payments or deletions.
+     */
+    fun runSafetyCheck() {
+        if (job?.isActive == true) {
+            notice("任务正在进行中", "请等当前任务结束后再测试安全确认。", ok = false)
+            return
+        }
+        if (confirmDeferred != null) return
+        val request = ConfirmRequest(
+            id = ++requestSeq,
+            category = "安全确认自检（不会执行任何真实操作）",
+            actionSummary = "确认敏感操作保护",
+            detail = "这是一次自检：能看到这个面板，说明遇到付款、删除、卸载、退出登录等敏感操作时，Jerica 会先暂停并请你确认。\n无论选择“允许执行”还是“拒绝”，都不会对手机做任何操作。",
+        )
+        val deferred = CompletableDeferred<Boolean>()
+        confirmDeferred = deferred
+        _live.update {
+            it.copy(
+                phase = AgentPhase.WAITING_CONFIRM,
+                headline = "等待你确认：${request.actionSummary}",
+                pendingConfirm = request,
+                streaming = "",
+            )
+        }
+        scope.launch {
+            var result: Boolean? = null
+            var stoppedByUser = false
+            try {
+                result = deferred.await()
+            } catch (e: CancellationException) {
+                stoppedByUser = _live.value.pendingConfirm?.id == request.id
+            } finally {
+                if (confirmDeferred === deferred) confirmDeferred = null
+                if (result == null && _live.value.pendingConfirm?.id == request.id) {
+                    _live.update { it.copy(pendingConfirm = null, phase = AgentPhase.IDLE, headline = "") }
+                } else if (result != null && job?.isActive != true && _live.value.pendingConfirm == null) {
+                    _live.update { it.copy(phase = AgentPhase.IDLE, headline = "") }
+                }
+            }
+            if (result == null && !stoppedByUser) return@launch
+            val body = when (result) {
+                true -> "你选择了「允许执行」。在真实任务中，只有你同意后 Jerica 才会执行这一步。"
+                false -> "你选择了「拒绝」。在真实任务中，被拒绝的操作不会执行。"
+                else -> "自检被停止，没有执行任何操作。"
+            }
+            timeline.add(TimelineItem(kind = TimelineKind.NOTICE, title = "安全确认自检完成", body = body, ok = true))
+        }
+    }
+
+    /** Clears the visible timeline and the in-memory conversation. */
+    fun clearConversation() {
+        if (job?.isActive == true) return
+        timeline.clear()
+        conversation.clear()
+        _live.value = AgentUiState()
+    }
+
+    // ---------------------------------------------------------------------
+    // Agent loop
+    // ---------------------------------------------------------------------
+
+    private suspend fun CoroutineScope.runTask(goal: String, maxSteps: Int) {
+        val service = AgentAccessibilityService.instance
+            ?: throw ModelException("无障碍服务已断开，请重新开启后再试")
+
+        // Load the primary model before the first observation so the user sees
+        // why the first step can take a few seconds.
+        updateLive { it.copy(phase = AgentPhase.THINKING, headline = "正在加载主模型（首次加载需要几秒）…", streaming = "") }
+        models.primary.ensureLoaded()
+
+        val dm = service.resources.displayMetrics
+        val installed = withContext(Dispatchers.Default) { apps.promptLabels(70) }
+        conversation.add(
+            ChatMessage(
+                "system",
+                AgentPrompts.buildSystemPrompt(installed, dm.widthPixels.coerceAtLeast(1), dm.heightPixels.coerceAtLeast(1)),
+            ),
+        )
+
+        var step = 0
+        var parseFailures = 0
+        var finishRejections = 0
+        var unchangedStreak = 0
+        var reflectUsed = false
+        var lastActionKey: String? = null
+        var pendingFeedback: String? = null
+        var secondaryNote: String? = null
+        var systemNote: String? = null
+        var secondaryBlocked = false
+        val recentSteps = ArrayList<String>()
+
+        while (isActive) {
+            if (step >= maxSteps) {
+                finishWithLimit(maxSteps, step)
+                return
+            }
+            step++
+
+            // --- 1. Observe the screen -------------------------------------
+            updateLive {
+                it.copy(
+                    phase = AgentPhase.OBSERVING,
+                    step = step,
+                    headline = "正在读取当前屏幕…",
+                    streaming = "",
+                    secondaryActivity = null,
+                )
+            }
+            val snapshot = service.captureScreen()
+            val settings = settingsStore.settings.value
+            var secondaryUsable = settings.secondaryEnabled &&
+                !settings.secondaryModelPath.isNullOrBlank() && !secondaryBlocked
+
+            var elementsForPrompt = snapshot.elements
+            var distillNote: String? = null
+            val obsSecondaryNote = secondaryNote
+            secondaryNote = null
+            val obsSystemNote = systemNote
+            systemNote = null
+
+            // --- 2. Secondary model distills crowded screens ----------------
+            if (secondaryUsable && snapshot.elements.size > DISTILL_THRESHOLD) {
+                updateLive { it.copy(phase = AgentPhase.DISTILLING, headline = "副模型正在筛选界面元素…") }
+                val distilled = withContext(Dispatchers.Default) {
+                    secondary.distill(goal, snapshot.appLabel, snapshot.elements)
+                }
+                val err = secondary.consumeError()
+                if (err != null) {
+                    secondaryBlocked = true
+                    secondaryUsable = false
+                    notice("副模型暂时不可用", "$err。本次任务将只使用主模型继续。", ok = false)
+                }
+                if (distilled != null) {
+                    val keepIds = distilled.keepIds
+                    if (!keepIds.isNullOrEmpty()) {
+                        val keep = snapshot.elements.filter { it.id in keepIds }
+                        val rest = snapshot.elements.filter { it.id !in keepIds }
+                        elementsForPrompt = (keep + rest).take(elementLimitFor(settings.primaryContext))
+                    } else if (snapshot.elements.size > elementLimitFor(settings.primaryContext)) {
+                        // The secondary model failed to pick ids; fall back to the
+                        // top-of-screen elements the main model would see anyway.
+                        elementsForPrompt = snapshot.elements.take(elementLimitFor(settings.primaryContext))
+                    }
+                    val parts = ArrayList<String>(2)
+                    if (distilled.summary.isNotBlank()) parts.add("画面：${distilled.summary}")
+                    if (distilled.note.isNotBlank()) parts.add("筛选理由：${distilled.note}")
+                    distillNote = parts.joinToString("；").takeIf { it.isNotBlank() }
+                    if (distillNote != null) {
+                        updateLive { it.copy(secondaryActivity = "副模型：$distillNote") }
+                    }
+                }
+            }
+
+            // --- 3. Build this turn's observation ---------------------------
+            val observation = AgentPrompts.buildObservation(
+                appLabel = snapshot.appLabel,
+                packageName = snapshot.packageName,
+                width = snapshot.width,
+                height = snapshot.height,
+                elements = elementsForPrompt,
+                isSelf = snapshot.isSelf,
+                imeVisible = snapshot.imeVisible,
+                hasScrollable = snapshot.hasScrollable,
+                feedback = pendingFeedback,
+                secondaryNote = listOfNotNull(obsSecondaryNote, distillNote?.let { "副模型已筛选界面：$it" })
+                    .joinToString("；").takeIf { it.isNotBlank() },
+                extraNote = obsSystemNote,
+                totalElements = snapshot.elements.size,
+                truncated = snapshot.truncated || elementsForPrompt.size < snapshot.elements.size,
+            )
+            pendingFeedback = null
+            conversation.add(ChatMessage("user", observation))
+
+            // --- 4. Primary model decides the next action -------------------
+            updateLive { it.copy(phase = AgentPhase.THINKING, headline = "主模型正在思考下一步…", streaming = "") }
+            val raw = generatePrimary(conversation)
+
+            val parsed = ActionParser.parse(raw)
+            if (parsed is ActionParseResult.Failure) {
+                parseFailures++
+                conversation.add(ChatMessage("assistant", raw.trim().take(500)))
+                timeline.add(
+                    TimelineItem(
+                        kind = TimelineKind.NOTICE,
+                        title = "模型输出无法解析（第 $parseFailures 次）",
+                        body = parsed.reason,
+                        meta = parsed.rawSnippet,
+                        ok = false,
+                        step = step,
+                    ),
+                )
+                if (parseFailures >= 3) {
+                    failTask(
+                        ModelException(
+                            "主模型连续 3 次没有输出可执行的 JSON 动作，任务已停止。可以尝试更换模型、提高主模型上下文长度，或把任务描述得更具体。",
+                        ),
+                    )
+                    return
+                }
+                pendingFeedback = "你上一条输出无法解析为动作（${parsed.reason}）。请只输出一个 JSON 对象，例如 " +
+                    "{\"thought\":\"简短想法\",\"action\":\"tap\",\"args\":{\"id\":3}}，不要输出 Markdown 或 JSON 以外的任何文字。"
+                continue
+            }
+            parseFailures = 0
+            val action = (parsed as ActionParseResult.Success).action
+            val args = action.args
+
+            // --- 5. ask_user: pause until the human replies ------------------
+            if (action.type == ActionType.ASK_USER) {
+                val question = args.rawString("question")?.trim().orEmpty().ifBlank { "请告诉 Jerica 下一步该怎么做？" }
+                conversation.add(ChatMessage("assistant", action.canonicalJson))
+                val qid = ++requestSeq
+                timeline.add(
+                    TimelineItem(
+                        kind = TimelineKind.QUESTION,
+                        title = "Jerica 想问你",
+                        body = question,
+                        step = step,
+                    ),
+                )
+                questionDeferred = CompletableDeferred()
+                updateLive {
+                    it.copy(
+                        phase = AgentPhase.WAITING_USER,
+                        headline = "等待你的回答",
+                        streaming = "",
+                        pendingQuestion = UserQuestion(qid, question),
+                    )
+                }
+                // The reply is typed in Jerica's own input bar, so surface the
+                // app instead of leaving the user on another screen wondering
+                // why nothing is happening.
+                bringAppToFront()
+                val answer = try {
+                    questionDeferred!!.await()
+                } finally {
+                    questionDeferred = null
+                    _live.update { if (it.pendingQuestion?.id == qid) it.copy(pendingQuestion = null) else it }
+                }
+                timeline.add(TimelineItem(kind = TimelineKind.USER, title = "你的回答", body = answer))
+                pendingFeedback = "用户已回答你的问题：${answer.take(800)}"
+                unchangedStreak = 0
+                reflectUsed = false
+                lastActionKey = null
+                continue
+            }
+
+            // --- 6. finish: secondary model verifies before accepting --------
+            if (action.type == ActionType.FINISH) {
+                val summary = args.rawString("summary")?.trim().orEmpty().ifBlank {
+                    action.thought.ifBlank { "任务已结束。" }
+                }
+                conversation.add(ChatMessage("assistant", action.canonicalJson))
+
+                var verifyNote: String? = null
+                var rejectedBySecondary = false
+                var rejectReason = ""
+
+                if (secondaryUsable) {
+                    updateLive { it.copy(phase = AgentPhase.VERIFYING, headline = "副模型正在核验任务结果…", streaming = "") }
+                    val verification = withContext(Dispatchers.Default) {
+                        secondary.verify(goal, summary, snapshot.appLabel, snapshot.elements)
+                    }
+                    val err = secondary.consumeError()
+                    if (err != null) {
+                        secondaryBlocked = true
+                        secondaryUsable = false
+                        notice("副模型暂时不可用", "$err。本次任务将只使用主模型继续。", ok = false)
+                    }
+                    if (verification != null) {
+                        if (verification.done) {
+                            verifyNote = "副模型已核验：${verification.reason}"
+                        } else if (finishRejections < MAX_FINISH_REJECTIONS) {
+                            finishRejections++
+                            rejectedBySecondary = true
+                            rejectReason = verification.reason
+                            timeline.add(
+                                TimelineItem(
+                                    kind = TimelineKind.NOTICE,
+                                    title = "副模型核验未通过（第 $finishRejections 次）",
+                                    body = verification.reason,
+                                    meta = "主模型报告：${summary.take(120)}",
+                                    ok = false,
+                                    step = step,
+                                ),
+                            )
+                        } else {
+                            verifyNote = "副模型仍有疑问：${verification.reason}（已多次未通过，按主模型报告结束）"
+                        }
+                    }
+                }
+                if (rejectedBySecondary) {
+                    pendingFeedback = "副模型核验后认为任务还没有完成：$rejectReason。请根据当前界面继续操作，把目标结果真正做出来。" +
+                        "如果确认已经完成，请通过新的操作让结果留在屏幕上，或再次 finish 并解释原因；不要只是重复同样的总结。"
+                    continue
+                }
+
+                val answerTitle = if (verifyNote != null && verifyNote.startsWith("副模型仍有疑问")) "任务结束（有保留）" else "任务完成"
+                timeline.add(
+                    TimelineItem(
+                        kind = TimelineKind.ANSWER,
+                        title = answerTitle,
+                        body = summary,
+                        note = verifyNote,
+                        ok = true,
+                        step = step,
+                    ),
+                )
+                _live.update {
+                    AgentUiState(
+                        running = false,
+                        phase = AgentPhase.FINISHED,
+                        step = step,
+                        maxSteps = maxSteps,
+                        headline = "任务完成",
+                        goal = goal,
+                        tokensPerSecond = it.tokensPerSecond,
+                    )
+                }
+                AgentForegroundService.stop(appContext)
+                return
+            }
+
+            // --- 6b. Refuse to replay an action that already did nothing ------
+            // Small local models sometimes repeat a failed call verbatim. Executing
+            // it again cannot change the screen, so intercept it and make the
+            // failure explicit instead of burning the remaining step budget.
+            if (lastActionKey != null && action.canonicalJson == lastActionKey) {
+                conversation.add(ChatMessage("assistant", action.canonicalJson))
+                timeline.add(
+                    TimelineItem(
+                        kind = TimelineKind.STEP,
+                        title = "步骤 $step · ${action.summary}",
+                        body = action.thought.ifBlank { "（主模型没有写下想法）" },
+                        meta = "未执行（系统拦截）：刚才已经做过完全相同的动作「${action.summary}」，界面没有任何变化。请换一个动作或换一个参数。",
+                        ok = false,
+                        step = step,
+                        action = action.type.wire,
+                    ),
+                )
+                pendingFeedback = "系统拦截：你刚才已经执行过完全相同的动作「${action.summary}」，界面没有发生任何变化，再执行一次也没有用。" +
+                    "不要重复它。请根据【当前界面】换一个不同的动作或不同的参数。"
+                systemNote = "上一条动作「${action.summary}」被系统拦截了。必须换一种做法：换一个应用名称、换一个元素编号，或改用其他动作。"
+                continue
+            }
+
+            // --- 7. Validate the action against the observed screen ----------
+            val targetId = when (action.type) {
+                ActionType.TAP, ActionType.LONG_PRESS, ActionType.TYPE -> args.intOrNull("id")
+                else -> null
+            }
+            val target: PromptElement? = targetId?.let { id -> snapshot.elements.firstOrNull { it.id == id } }
+
+            if (snapshot.isSelf && action.type in SELF_BLOCKED_ACTIONS) {
+                conversation.add(ChatMessage("assistant", action.canonicalJson))
+                val fb = "当前界面是 Jerica 自己的界面，不能在这里执行「${action.type.wire}」。" +
+                    "需要操作手机时请用 open_app 打开目标应用，args 的 name 填应用名称；不需要操作手机时直接 finish 回答用户。"
+                timeline.add(
+                    TimelineItem(
+                        kind = TimelineKind.STEP,
+                        title = "步骤 $step · ${action.summary}",
+                        body = action.thought.ifBlank { "（主模型没有写下想法）" },
+                        meta = "未执行：$fb",
+                        ok = false,
+                        step = step,
+                        action = action.type.wire,
+                    ),
+                )
+                pendingFeedback = fb
+                continue
+            }
+
+            if (targetId != null && target == null) {
+                val available = if (snapshot.elements.isEmpty()) {
+                    "当前界面没有任何可操作元素"
+                } else {
+                    "当前可用编号为 ${snapshot.elements.first().id}–${snapshot.elements.last().id}（共 ${snapshot.elements.size} 个）"
+                }
+                val fb = "元素编号 [$targetId] 不存在，$available。请只使用【当前界面】中列出的编号。"
+                conversation.add(ChatMessage("assistant", action.canonicalJson))
+                timeline.add(
+                    TimelineItem(
+                        kind = TimelineKind.STEP,
+                        title = "步骤 $step · ${action.summary}",
+                        body = action.thought.ifBlank { "（主模型没有写下想法）" },
+                        meta = "未执行：$fb",
+                        ok = false,
+                        step = step,
+                        action = action.type.wire,
+                    ),
+                )
+                pendingFeedback = fb
+                continue
+            }
+
+            // --- 8. Safety net for sensitive commits -------------------------
+            val nearby = if (action.type == ActionType.TAP_XY) {
+                SensitiveGuard.elementsNear(
+                    snapshot.elements,
+                    args.intOrNull("x") ?: -1,
+                    args.intOrNull("y") ?: -1,
+                )
+            } else {
+                emptyList()
+            }
+            val risk = if (settings.confirmSensitive) SensitiveGuard.assess(action, target, nearby) else null
+
+            val stepTitle = "步骤 $step · ${action.summary}"
+            val stepCard = timeline.add(
+                TimelineItem(
+                    kind = TimelineKind.STEP,
+                    title = if (risk != null) "$stepTitle（敏感操作）" else stepTitle,
+                    body = action.thought.ifBlank { "（主模型没有写下想法）" },
+                    meta = "参数：${action.args}",
+                    note = distillNote?.let { "副模型：$it" },
+                    ok = true,
+                    step = step,
+                    action = action.type.wire,
+                ),
+            )
+            conversation.add(ChatMessage("assistant", action.canonicalJson))
+
+            if (risk != null) {
+                val detail = buildString {
+                    append("命中：").append(risk.keyword).append("（").append(risk.source).append("）\n")
+                    if (target != null) {
+                        append("目标元素：[").append(target.id).append("] ")
+                            .append(target.text.ifBlank { target.desc }.ifBlank { target.role }).append('\n')
+                    }
+                    if (action.thought.isNotBlank()) append("主模型想法：").append(action.thought.take(120))
+                }.trim()
+                val request = ConfirmRequest(++requestSeq, risk.category, action.summary, detail)
+                confirmDeferred = CompletableDeferred()
+                updateLive {
+                    it.copy(
+                        phase = AgentPhase.WAITING_CONFIRM,
+                        headline = "等待你确认：${action.summary}",
+                        streaming = "",
+                        pendingConfirm = request,
+                    )
+                }
+                if (!OverlayHost.available.value) bringAppToFront()
+                val approved = try {
+                    confirmDeferred!!.await()
+                } finally {
+                    confirmDeferred = null
+                    _live.update { if (it.pendingConfirm?.id == request.id) it.copy(pendingConfirm = null) else it }
+                }
+                if (!approved) {
+                    val message = "你拒绝了该敏感操作，未执行"
+                    timeline.update(stepCard.id) {
+                        it.copy(ok = false, meta = "参数：${action.args}\n结果：$message")
+                    }
+                    pendingFeedback = "用户拒绝执行敏感操作「${action.summary}」（类型：${risk.category}）。不要再次尝试该操作；" +
+                        "如果用户有别的需求请先询问，否则直接 finish 并如实说明用户拒绝了该操作。"
+                    unchangedStreak = 0
+                    reflectUsed = false
+                    lastActionKey = null
+                    continue
+                }
+                updateLive { it.copy(phase = AgentPhase.ACTING, headline = "已获确认，正在执行：${action.summary}") }
+            } else {
+                updateLive { it.copy(phase = AgentPhase.ACTING, headline = "正在执行：${action.summary}", streaming = "") }
+            }
+
+            // --- 9. Execute ---------------------------------------------------
+            val result = executeAction(service, snapshot, action, target)
+            timeline.update(stepCard.id) {
+                it.copy(ok = result.ok, meta = "参数：${action.args}\n结果：${result.message}")
+            }
+            recentSteps.add("第 $step 步：${action.summary} → ${result.message}")
+            if (recentSteps.size > 12) recentSteps.removeAt(0)
+            pendingFeedback = if (result.ok) result.message
+            else "操作未成功：${result.message}。下一步请换一种做法，不要重复同样的参数。"
+
+            if (action.type == ActionType.WAIT) {
+                // A wait action already consumed its delay; the next observation
+                // will show whether anything changed.
+                continue
+            }
+
+            // --- 10. Let the UI settle, then track stuck states ----------------
+            updateLive { it.copy(phase = AgentPhase.OBSERVING, headline = "正在确认操作后的界面…") }
+            val after = awaitScreenStable(service, settings.stepDelayMs)
+            val changed = after.signature() != snapshot.signature()
+            if (changed) {
+                unchangedStreak = 0
+                reflectUsed = false
+                lastActionKey = null
+            } else {
+                unchangedStreak++
+                val repeated = action.canonicalJson == lastActionKey
+                lastActionKey = action.canonicalJson
+                if (repeated) {
+                    pendingFeedback = "${pendingFeedback ?: result.message}（你重复了与上一步相同的动作，界面没有变化，请换一种做法）"
+                }
+                if (unchangedStreak >= 2 && !reflectUsed) {
+                    reflectUsed = true
+                    if (secondaryUsable) {
+                        updateLive {
+                            it.copy(
+                                phase = AgentPhase.REFLECTING,
+                                headline = "界面没有变化，副模型正在分析原因…",
+                            )
+                        }
+                        val advice = withContext(Dispatchers.Default) {
+                            secondary.reflect(goal, recentSteps, after.appLabel, after.elements, isSelf = after.isSelf)
+                        }
+                        val err = secondary.consumeError()
+                        if (err != null) {
+                            secondaryBlocked = true
+                            secondaryUsable = false
+                            notice("副模型暂时不可用", "$err。本次任务将只使用主模型继续。", ok = false)
+                        }
+                        if (!advice.isNullOrBlank()) {
+                            secondaryNote = "界面已连续 $unchangedStreak 步没有变化。副模型建议：$advice"
+                            timeline.add(
+                                TimelineItem(
+                                    kind = TimelineKind.NOTICE,
+                                    title = "副模型提示：换一种做法",
+                                    body = advice,
+                                    meta = "连续 $unchangedStreak 步界面没有变化",
+                                    step = step,
+                                ),
+                            )
+                        }
+                    }
+                }
+                if (unchangedStreak >= 3 && secondaryNote == null) {
+                    secondaryNote = "界面已经连续 $unchangedStreak 步没有变化。请不要再重复同样的动作，" +
+                        "换一种做法：点击其他元素、滑动屏幕、返回上一页、用 open_app 重新打开应用，或 ask_user。"
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Primary model generation & context fitting
+    // ---------------------------------------------------------------------
+
+    private suspend fun generatePrimary(history: List<ChatMessage>): String {
+        val engine = models.primary
+        val messages = fitConversationForPrimary(history, engine)
+        val buffer = StringBuilder()
+        var lastEmit = 0L
+        val result = engine.generate(
+            messages = messages,
+            config = GenerationConfig(
+                maxTokens = PRIMARY_MAX_TOKENS,
+                temperature = 0.3f,
+                topP = 0.9f,
+                topK = 40,
+                minP = 0.05f,
+                repeatPenalty = 1.08f,
+            ),
+            onToken = { piece ->
+                buffer.append(piece)
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastEmit >= 80L) {
+                    lastEmit = now
+                    val preview = previewThought(buffer.toString())
+                    _live.update { if (it.phase == AgentPhase.THINKING) it.copy(streaming = preview) else it }
+                }
+            },
+        )
+        _live.update {
+            it.copy(streaming = "", tokensPerSecond = result.tokensPerSecond.takeIf { v -> v > 0.0 } ?: it.tokensPerSecond)
+        }
+        return result.text
+    }
+
+    /**
+     * Keeps the prefix (system prompt + first task description) stable so the
+     * native KV cache can be reused, compacts older observations, then drops
+     * the oldest turns and finally trims the newest observation from the tail
+     * when the context window is small.
+     */
+    private suspend fun fitConversationForPrimary(full: List<ChatMessage>, engine: LlamaEngine): List<ChatMessage> {
+        val nCtx = engine.contextSize()
+        val limit = nCtx - PRIMARY_MAX_TOKENS
+        val current = full.toMutableList()
+        suspend fun tokens(list: List<ChatMessage>): Int = engine.promptTokenCount(list)
+        if (tokens(current) <= limit) return current
+
+        // Stage 1: compact older observations, oldest first.
+        for (i in 2 until current.lastIndex) {
+            if (current[i].role != "user") continue
+            val original = current[i].content
+            val compacted = AgentPrompts.compactObservation(original)
+            if (compacted.length + 20 < original.length) {
+                current[i] = ChatMessage("user", compacted)
+                if (tokens(current) <= limit) return current
+            }
+        }
+
+        // Stage 2: drop the oldest (assistant, observation) pair, keeping the
+        // system prompt, the original task and the newest messages.
+        while (current.size > 5) {
+            val removeEnd = minOf(4, current.lastIndex)
+            if (removeEnd <= 2) break
+            current.subList(2, removeEnd).clear()
+            if (tokens(current) <= limit) return current
+        }
+
+        // Stage 3: trim the current observation from its tail.
+        while (true) {
+            val t = tokens(current)
+            if (t <= limit) return current
+            val lastIndex = current.lastIndex
+            if (lastIndex < 1) break
+            val last = current[lastIndex].content
+            if (last.length <= 240) break
+            val cut = (last.length * 0.78).toInt().coerceAtLeast(200)
+            val shortened = last.take(cut).substringBeforeLast('\n').trimEnd() +
+                "\n（界面元素过多，为适配上下文已省略后半部分）"
+            if (shortened.length >= last.length) break
+            current[lastIndex] = ChatMessage("user", shortened)
+        }
+
+        val finalTokens = tokens(current)
+        if (finalTokens > limit) {
+            throw ModelException(
+                "主模型上下文空间不足：提示词约 $finalTokens tokens，上下文上限 $nCtx（还需为回复预留 $PRIMARY_MAX_TOKENS）。" +
+                    "请在设置中把主模型上下文提高到 4096 或更高。",
+            )
+        }
+        return current
+    }
+
+    private fun previewThought(raw: String): String {
+        val match = Regex("\"thought\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.){0,400})").find(raw)
+        if (match != null) {
+            return match.groupValues[1]
+                .replace("\\n", " ")
+                .replace("\\\"", "\"")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+                .take(160)
+        }
+        var text = raw.trimStart()
+        if (text.startsWith("{")) text = text.removePrefix("{").trimStart()
+        text = text.removePrefix("\"thought\"").trimStart().removePrefix(":").trimStart().trimStart('"')
+        return text.replace(Regex("\\s+"), " ").take(160)
+    }
+
+    // ---------------------------------------------------------------------
+    // Action execution
+    // ---------------------------------------------------------------------
+
+    private suspend fun executeAction(
+        service: AgentAccessibilityService,
+        snapshot: ScreenSnapshot,
+        action: AgentAction,
+        target: PromptElement?,
+    ): ActionResult {
+        val args: JsonObject = action.args
+        return when (action.type) {
+            ActionType.TAP -> {
+                val el = target ?: return ActionResult(false, "目标元素不存在")
+                val node = snapshot.nodesById[el.id]
+                if (service.tapElement(el, node, longPress = false)) {
+                    ActionResult(true, "已点击 [${el.id}] ${labelOf(el)}")
+                } else {
+                    ActionResult(false, "点击 [${el.id}] 未成功（系统未执行手势，或该元素不可点击）")
+                }
+            }
+
+            ActionType.LONG_PRESS -> {
+                val el = target ?: return ActionResult(false, "目标元素不存在")
+                val node = snapshot.nodesById[el.id]
+                val duration = (args.intOrNull("duration_ms") ?: 700).coerceIn(400, 2500).toLong()
+                if (service.longPressElement(el, node, duration)) {
+                    ActionResult(true, "已长按 [${el.id}] ${labelOf(el)}")
+                } else {
+                    ActionResult(false, "长按 [${el.id}] 未成功")
+                }
+            }
+
+            ActionType.TYPE -> {
+                val el = target ?: return ActionResult(false, "输入框不存在")
+                val text = args.rawString("text").orEmpty()
+                val submit = args.boolOrNull("submit") ?: false
+                service.typeInto(el, snapshot.nodesById[el.id], text, submit)
+            }
+
+            ActionType.SWIPE -> {
+                val direction = args.rawString("direction") ?: "up"
+                val distance = args.floatOrNull("distance") ?: 0.45f
+                if (service.swipe(direction, distance)) {
+                    ActionResult(true, "已${swipeWord(direction)}屏幕")
+                } else {
+                    ActionResult(false, "滑动手势未被系统接受")
+                }
+            }
+
+            ActionType.BACK ->
+                if (service.globalAction(AccessibilityService.GLOBAL_ACTION_BACK)) ActionResult(true, "已返回上一页")
+                else ActionResult(false, "返回操作失败")
+
+            ActionType.HOME ->
+                if (service.globalAction(AccessibilityService.GLOBAL_ACTION_HOME)) ActionResult(true, "已回到桌面")
+                else ActionResult(false, "回到桌面失败")
+
+            ActionType.RECENTS ->
+                if (service.globalAction(AccessibilityService.GLOBAL_ACTION_RECENTS)) ActionResult(true, "已打开最近任务")
+                else ActionResult(false, "打开最近任务失败")
+
+            ActionType.NOTIFICATIONS ->
+                if (service.globalAction(AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS)) ActionResult(true, "已打开通知栏")
+                else ActionResult(false, "打开通知栏失败")
+
+            ActionType.WAIT -> {
+                val ms = (args.intOrNull("ms") ?: 800).coerceIn(100, 5000)
+                delay(ms.toLong())
+                ActionResult(true, "已等待 $ms 毫秒")
+            }
+
+            ActionType.OPEN_APP -> withContext(Dispatchers.Default) {
+                apps.launchApp(rawName = args.rawString("name"), rawPackage = args.rawString("package"))
+            }
+
+            ActionType.OPEN_URL -> {
+                val url = args.rawString("url").orEmpty()
+                if (url.isBlank() || (!url.startsWith("http://", true) && !url.startsWith("https://", true))) {
+                    ActionResult(false, "链接无效：$url")
+                } else {
+                    openUrl(url)
+                }
+            }
+
+            ActionType.TAP_XY -> {
+                val x = args.intOrNull("x")
+                val y = args.intOrNull("y")
+                when {
+                    x == null || y == null -> ActionResult(false, "缺少点击坐标")
+                    x < 0 || y < 0 || x >= snapshot.width || y >= snapshot.height ->
+                        ActionResult(false, "坐标 ($x, $y) 超出屏幕范围 ${snapshot.width}×${snapshot.height}")
+
+                    service.tapCoordinates(x, y) -> ActionResult(true, "已点击坐标 ($x, $y)")
+                    else -> ActionResult(false, "点击坐标 ($x, $y) 失败")
+                }
+            }
+
+            ActionType.ASK_USER, ActionType.FINISH -> ActionResult(true, "无需界面操作")
+        }
+    }
+
+    private fun labelOf(el: PromptElement): String =
+        el.text.ifBlank { el.desc }.ifBlank { el.role }.replace(Regex("\\s+"), " ").take(24)
+
+    private fun swipeWord(direction: String): String = when (direction) {
+        "up" -> "上滑"
+        "down" -> "下滑"
+        "left" -> "左滑"
+        "right" -> "右滑"
+        else -> "滑动"
+    }
+
+    private fun openUrl(url: String): ActionResult = try {
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        appContext.startActivity(intent)
+        ActionResult(true, "已请求系统打开链接 ${url.take(60)}")
+    } catch (t: Throwable) {
+        ActionResult(false, "没有应用可以打开该链接：${t.message ?: "未知错误"}")
+    }
+
+    /**
+     * Waits at least [minWaitMs], then polls the screen until two consecutive
+     * captures are identical (or [STABLE_MAX_WAIT_MS] elapses). Returns the
+     * last snapshot so the caller can compare signatures.
+     */
+    private suspend fun awaitScreenStable(service: AgentAccessibilityService, minWaitMs: Int): ScreenSnapshot {
+        delay(minWaitMs.coerceIn(250, 2500).toLong())
+        var prev = service.captureScreen()
+        val start = SystemClock.elapsedRealtime()
+        while (SystemClock.elapsedRealtime() - start < STABLE_MAX_WAIT_MS) {
+            delay(280L)
+            val next = service.captureScreen()
+            if (next.signature() == prev.signature()) return next
+            prev = next
+        }
+        return prev
+    }
+
+    // ---------------------------------------------------------------------
+    // State transitions
+    // ---------------------------------------------------------------------
+
+    private fun updateLive(transform: (AgentUiState) -> AgentUiState) {
+        _live.update(transform)
+    }
+
+    private fun finalizeStopped() {
+        confirmDeferred = null
+        questionDeferred = null
+        val prev = _live.value
+        _live.value = AgentUiState(
+            running = false,
+            phase = AgentPhase.STOPPED,
+            step = prev.step,
+            maxSteps = prev.maxSteps,
+            headline = "任务已停止",
+            goal = prev.goal,
+            tokensPerSecond = prev.tokensPerSecond,
+        )
+        timeline.add(
+            TimelineItem(
+                kind = TimelineKind.NOTICE,
+                title = "任务已停止",
+                body = if (prev.step > 0) "你在第 ${prev.step} 步停止了任务。" else "任务已在你发出指令后被停止。",
+                ok = false,
+                step = prev.step,
+            ),
+        )
+        AgentForegroundService.stop(appContext)
+    }
+
+    private fun failTask(t: Throwable) {
+        val message = when (t) {
+            is ModelException -> t.message?.takeIf { it.isNotBlank() } ?: "模型出错"
+            is OutOfMemoryError -> "内存不足，请降低上下文长度、关闭其他应用，或换用更小的模型"
+            else -> t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
+        }
+        finishWithError("任务中止", message, _live.value.step)
+    }
+
+    private fun finishWithLimit(maxSteps: Int, step: Int) {
+        val message = "已达到最大步数限制（$maxSteps 步），任务自动停止。你可以在设置中提高“最大步数”，或把任务拆成更小的步骤再试。"
+        finishWithError("达到步数上限", message, step)
+    }
+
+    private fun finishWithError(title: String, message: String, step: Int) {
+        confirmDeferred = null
+        questionDeferred = null
+        val prev = _live.value
+        _live.value = AgentUiState(
+            running = false,
+            phase = AgentPhase.ERROR,
+            step = step,
+            maxSteps = prev.maxSteps,
+            headline = title,
+            goal = prev.goal,
+            tokensPerSecond = prev.tokensPerSecond,
+        )
+        timeline.add(TimelineItem(kind = TimelineKind.NOTICE, title = title, body = message, ok = false, step = step))
+        AgentForegroundService.stop(appContext)
+    }
+
+    private fun notice(title: String, body: String = "", ok: Boolean = true) {
+        timeline.add(TimelineItem(kind = TimelineKind.NOTICE, title = title, body = body, ok = ok))
+    }
+
+    private fun bringAppToFront() {
+        runCatching {
+            appContext.startActivity(
+                Intent(appContext, MainActivity::class.java).addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                        Intent.FLAG_ACTIVITY_REORDER_TO_FRONT,
+                ),
+            )
+        }
+    }
+
+    private fun elementLimitFor(primaryContext: Int): Int = when {
+        primaryContext >= 8192 -> 64
+        primaryContext >= 6144 -> 54
+        primaryContext >= 4096 -> 42
+        primaryContext >= 3072 -> 28
+        else -> 16
+    }
+
+    private companion object {
+        const val PRIMARY_MAX_TOKENS = 360
+        const val DISTILL_THRESHOLD = 20
+        const val MAX_FINISH_REJECTIONS = 2
+        const val STABLE_MAX_WAIT_MS = 2600L
+
+        val SELF_BLOCKED_ACTIONS = setOf(
+            ActionType.TAP,
+            ActionType.LONG_PRESS,
+            ActionType.TYPE,
+            ActionType.TAP_XY,
+            ActionType.SWIPE,
+        )
+    }
+}

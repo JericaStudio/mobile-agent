@@ -1,0 +1,555 @@
+package com.jerica.agent.access
+
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityServiceInfo
+import android.accessibilityservice.GestureDescription
+import android.content.Intent
+import android.graphics.Path
+import android.graphics.Rect
+import android.os.Build
+import android.os.Bundle
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
+import com.jerica.agent.JericaApp
+import com.jerica.agent.agent.PromptElement
+import com.jerica.agent.device.ActionResult
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.resume
+
+/**
+ * The "hands and eyes" of Jerica. It reads the active window's accessibility
+ * tree into a compact numbered element list, and performs taps, long-presses,
+ * swipes, text entry and global navigation as real system gestures.
+ */
+class AgentAccessibilityService : AccessibilityService() {
+
+    companion object {
+        @Volatile
+        var instance: AgentAccessibilityService? = null
+            private set
+
+        val connected = MutableStateFlow(false)
+
+        private const val MAX_VISITED_NODES = 4000
+        private const val MAX_ELEMENTS = 100
+    }
+
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var overlay: OverlayController? = null
+    private val labelCache = HashMap<String, String>()
+
+    @Volatile
+    private var lastPackage: String = ""
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        instance = this
+        connected.value = true
+        serviceInfo = (serviceInfo ?: AccessibilityServiceInfo()).apply {
+            flags = flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or
+                AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS or AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS
+        }
+        val app = application as JericaApp
+        val controller = app.controller
+        val overlayController = OverlayController(this, controller).also { overlay = it }
+        OverlayHost.setAvailable(true)
+        serviceScope.launch {
+            controller.overlay.collect { state -> overlayController.render(state) }
+        }
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        val pkg = event?.packageName?.toString()
+        if (!pkg.isNullOrBlank()) lastPackage = pkg
+    }
+
+    override fun onInterrupt() {
+        // Nothing to interrupt: gestures are short and each action reports its own result.
+    }
+
+    override fun onUnbind(intent: Intent?): Boolean {
+        detach()
+        return super.onUnbind(intent)
+    }
+
+    override fun onDestroy() {
+        detach()
+        serviceScope.cancel()
+        super.onDestroy()
+    }
+
+    private fun detach() {
+        if (instance === this) {
+            instance = null
+            connected.value = false
+        }
+        overlay?.removeAll()
+        overlay = null
+        OverlayHost.setAvailable(false)
+        // Losing the "hands and eyes" mid-task makes any further step meaningless.
+        runCatching {
+            val controller = (application as? JericaApp)?.controller
+            if (controller?.live?.value?.running == true) controller.stop()
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Screen capture
+    // ---------------------------------------------------------------------
+
+    private class Builder(
+        val node: AccessibilityNodeInfo,
+        val bounds: Rect,
+        val editable: Boolean,
+        val password: Boolean,
+        val clickable: Boolean,
+        val longClickable: Boolean,
+        val checkable: Boolean,
+        val enabled: Boolean,
+        val checked: Boolean,
+        val selected: Boolean,
+        val focused: Boolean,
+        val isPasswordField: Boolean,
+    ) {
+        val textParts = LinkedHashSet<String>()
+        val descParts = LinkedHashSet<String>()
+
+        fun addText(text: String, desc: String) {
+            if (text.isNotEmpty() && textParts.size < 6) textParts.add(text)
+            if (desc.isNotEmpty() && descParts.size < 4) descParts.add(desc)
+        }
+
+        val cx: Int get() = bounds.centerX()
+        val cy: Int get() = bounds.centerY()
+
+        fun role(): String = when {
+            editable -> if (isPasswordField) "密码输入框" else "输入框"
+            checkable -> "复选框"
+            clickable -> "可点击"
+            longClickable -> "可长按"
+            else -> "文本"
+        }
+
+        fun toPromptElement(id: Int, screenW: Int, screenH: Int): PromptElement {
+            val role = role()
+            val states = ArrayList<String>(3)
+            if (!enabled) states.add("不可用")
+            if (checkable) states.add(if (checked) "已勾选" else "未勾选")
+            if (selected && !checkable) states.add("已选中")
+            if (editable && focused) states.add("输入中")
+            val text = if (isPasswordField) "" else textParts.joinToString(" ").take(100)
+            val desc = descParts.joinToString(" ").take(80)
+            return PromptElement(
+                id = id,
+                role = role,
+                text = text,
+                desc = desc,
+                states = states,
+                cx = cx.coerceIn(0, (screenW - 1).coerceAtLeast(0)),
+                cy = cy.coerceIn(0, (screenH - 1).coerceAtLeast(0)),
+                clickable = clickable,
+                editable = editable,
+                scrollable = false,
+                checkable = checkable,
+            )
+        }
+    }
+
+    suspend fun captureScreen(): ScreenSnapshot = withContext(Dispatchers.Main.immediate) {
+        val dm = resources.displayMetrics
+        val width = dm.widthPixels.coerceAtLeast(1)
+        val height = dm.heightPixels.coerceAtLeast(1)
+        val imeVisible = runCatching {
+            windows.any { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD && it.isActive }
+        }.getOrDefault(false)
+
+        val root = pickRoot() ?: return@withContext ScreenSnapshot(
+            packageName = lastPackage,
+            appLabel = labelFor(lastPackage),
+            width = width,
+            height = height,
+            elements = emptyList(),
+            nodesById = emptyMap(),
+            isSelf = lastPackage == packageName,
+            imeVisible = imeVisible,
+            hasScrollable = false,
+            visibleTexts = emptyList(),
+            truncated = false,
+        )
+
+        val pkg = root.packageName?.toString().orEmpty()
+        if (pkg == packageName) {
+            // Never let the agent operate its own UI; report it as an opaque screen.
+            return@withContext ScreenSnapshot(
+                packageName = pkg,
+                appLabel = "Jerica",
+                width = width,
+                height = height,
+                elements = emptyList(),
+                nodesById = emptyMap(),
+                isSelf = true,
+                imeVisible = imeVisible,
+                hasScrollable = false,
+                visibleTexts = emptyList(),
+                truncated = false,
+            )
+        }
+
+        val screenRect = Rect(0, 0, width, height)
+        val builders = ArrayList<Builder>()
+        val visibleTexts = LinkedHashSet<String>()
+        var hasScrollable = false
+        var visited = 0
+
+        fun clean(s: CharSequence?): String {
+            if (s == null) return ""
+            return s.toString()
+                .replace(Regex("[\\r\\n\\t]+"), " ")
+                .replace(Regex(" {2,}"), " ")
+                .trim()
+                .take(90)
+        }
+
+        fun walk(node: AccessibilityNodeInfo, activeTarget: Builder?, depth: Int) {
+            if (depth > 60 || visited >= MAX_VISITED_NODES) return
+            visited++
+            if (!node.isVisibleToUser) return
+            val bounds = Rect()
+            node.getBoundsInScreen(bounds)
+            if (bounds.width() <= 1 || bounds.height() <= 1) return
+            if (!Rect.intersects(screenRect, bounds)) return
+
+            val scrollable = node.isScrollable
+            if (scrollable) hasScrollable = true
+            val editable = node.isEditable
+            val clickable = node.isClickable
+            val longClickable = node.isLongClickable
+            val checkable = node.isCheckable
+            val actionable = clickable || editable || longClickable || checkable
+
+            val rawText = if (node.isPassword) "" else clean(node.text)
+            val rawDesc = clean(node.contentDescription)
+            if (rawText.isNotEmpty() && visibleTexts.size < 140) visibleTexts.add(rawText)
+            if (rawDesc.isNotEmpty() && visibleTexts.size < 140) visibleTexts.add(rawDesc)
+            val hasOwnText = rawText.isNotEmpty() || rawDesc.isNotEmpty()
+
+            if (actionable) {
+                val builder = Builder(
+                    node = node,
+                    bounds = Rect(bounds),
+                    editable = editable,
+                    password = node.isPassword,
+                    clickable = clickable,
+                    longClickable = longClickable,
+                    checkable = checkable,
+                    enabled = node.isEnabled,
+                    checked = node.isChecked,
+                    selected = node.isSelected,
+                    focused = node.isFocused,
+                    isPasswordField = editable && node.isPassword,
+                )
+                builder.addText(rawText, rawDesc)
+                builders.add(builder)
+                val count = node.childCount
+                for (i in 0 until count) {
+                    val child = node.getChild(i) ?: continue
+                    walk(child, builder, depth + 1)
+                }
+                return
+            }
+
+            if (hasOwnText) {
+                val target = activeTarget ?: Builder(
+                    node = node,
+                    bounds = Rect(bounds),
+                    editable = false,
+                    password = false,
+                    clickable = false,
+                    longClickable = false,
+                    checkable = false,
+                    enabled = node.isEnabled,
+                    checked = false,
+                    selected = node.isSelected,
+                    focused = false,
+                    isPasswordField = false,
+                ).also { builders.add(it) }
+                target.addText(rawText, rawDesc)
+                val count = node.childCount
+                for (i in 0 until count) {
+                    val child = node.getChild(i) ?: continue
+                    walk(child, target, depth + 1)
+                }
+                return
+            }
+
+            val count = node.childCount
+            for (i in 0 until count) {
+                val child = node.getChild(i) ?: continue
+                walk(child, activeTarget, depth + 1)
+            }
+        }
+
+        walk(root, null, 0)
+
+        // Remove exact duplicate bounds groups, preferring inputs and richer text.
+        fun richness(b: Builder): Int =
+            (if (b.editable) 1000 else 0) + (if (b.checkable) 400 else 0) +
+                (b.textParts.joinToString(" ").length + b.descParts.joinToString(" ").length).coerceAtMost(300) +
+                (if (b.clickable) 20 else 0)
+
+        val grouped = LinkedHashMap<String, Builder>()
+        for (b in builders) {
+            val key = "${b.bounds.left},${b.bounds.top},${b.bounds.right},${b.bounds.bottom}"
+            val existing = grouped[key]
+            if (existing == null || richness(b) > richness(existing)) grouped[key] = b
+        }
+        // An unlabeled clickable container wrapping a labeled child at the same center adds no information.
+        val withoutRedundantParents = grouped.values.filter { b ->
+            val noLabel = b.textParts.isEmpty() && b.descParts.isEmpty() && !b.editable && !b.checkable
+            if (!noLabel) return@filter true
+            grouped.values.none { other ->
+                other !== b && (other.textParts.isNotEmpty() || other.descParts.isNotEmpty()) &&
+                    kotlin.math.abs(other.cx - b.cx) <= 8 && kotlin.math.abs(other.cy - b.cy) <= 8 &&
+                    other.bounds.intersect(b.bounds)
+            }
+        }
+
+        val limited = withoutRedundantParents.take(MAX_ELEMENTS)
+        val elements = ArrayList<PromptElement>(limited.size)
+        val nodes = HashMap<Int, AccessibilityNodeInfo>(limited.size)
+        limited.forEachIndexed { index, b ->
+            elements.add(b.toPromptElement(index, width, height))
+            nodes[index] = b.node
+        }
+
+        ScreenSnapshot(
+            packageName = pkg,
+            appLabel = labelFor(pkg),
+            width = width,
+            height = height,
+            elements = elements,
+            nodesById = nodes,
+            isSelf = false,
+            imeVisible = imeVisible,
+            hasScrollable = hasScrollable,
+            visibleTexts = visibleTexts.toList().take(140),
+            truncated = withoutRedundantParents.size > MAX_ELEMENTS,
+        )
+    }
+
+    /**
+     * Picks the root of the app window the user is actually looking at. Our own
+     * overlay windows must never shadow the app underneath, while Jerica's own
+     * activity is deliberately reported as an opaque "self" screen.
+     */
+    private fun pickRoot(): AccessibilityNodeInfo? {
+        val all = runCatching { windows }.getOrDefault(emptyList())
+        val appWindows = all.filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+        val activeApp = appWindows.firstOrNull { it.isActive }
+        if (activeApp != null) {
+            val root = runCatching { activeApp.root }.getOrNull()
+            if (root != null) return root
+        }
+        val activeRoot = runCatching { rootInActiveWindow }.getOrNull()
+        if (activeRoot != null) {
+            val pkg = activeRoot.packageName?.toString()
+            if (pkg != packageName) return activeRoot
+            // An overlay or transient popup stole the "active" flag; fall back
+            // to the topmost real application window that is not ours.
+            val other = appWindows.firstOrNull { w ->
+                val p = runCatching { w.root?.packageName?.toString() }.getOrNull()
+                !p.isNullOrEmpty() && p != packageName
+            }
+            return runCatching { other?.root }.getOrNull() ?: activeRoot
+        }
+        return appWindows.firstNotNullOfOrNull { w -> runCatching { w.root }.getOrNull() }
+    }
+
+    fun labelFor(pkg: String): String {
+        if (pkg.isBlank()) return "未知应用"
+        labelCache[pkg]?.let { return it }
+        val label = runCatching {
+            val info = packageManager.getApplicationInfo(pkg, 0)
+            packageManager.getApplicationLabel(info).toString().trim()
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: pkg
+        labelCache[pkg] = label
+        return label
+    }
+
+    // ---------------------------------------------------------------------
+    // Gestures and text entry
+    // ---------------------------------------------------------------------
+
+    private suspend fun dispatchStroke(path: Path, durationMs: Long): Boolean =
+        withContext(Dispatchers.Main.immediate) {
+            val safeDuration = durationMs.coerceIn(20L, 5000L)
+            val gesture = runCatching {
+                GestureDescription.Builder()
+                    .addStroke(GestureDescription.StrokeDescription(path, 0L, safeDuration))
+                    .build()
+            }.getOrNull() ?: return@withContext false
+
+            withTimeoutOrNull(safeDuration + 2500L) {
+                suspendCancellableCoroutine { cont ->
+                    val callback = object : GestureResultCallback() {
+                        override fun onCompleted(gestureDescription: GestureDescription?) {
+                            if (cont.isActive) cont.resume(true)
+                        }
+
+                        override fun onCancelled(gestureDescription: GestureDescription?) {
+                            if (cont.isActive) cont.resume(false)
+                        }
+                    }
+                    val accepted = runCatching { dispatchGesture(gesture, callback, null) }.getOrDefault(false)
+                    if (!accepted && cont.isActive) cont.resume(false)
+                }
+            } ?: false
+        }
+
+    suspend fun tapAt(x: Float, y: Float, pressMs: Long = 55L): Boolean {
+        val path = Path().apply {
+            moveTo(x.coerceAtLeast(1f), y.coerceAtLeast(1f))
+            lineTo(x.coerceAtLeast(1f) + 1f, y.coerceAtLeast(1f))
+        }
+        return dispatchStroke(path, pressMs)
+    }
+
+    suspend fun tapElement(element: PromptElement, node: AccessibilityNodeInfo?, longPress: Boolean = false): Boolean {
+        val gestureOk = tapAt(element.cx.toFloat(), element.cy.toFloat(), if (longPress) 750L else 55L)
+        if (gestureOk) return true
+        if (node != null && !longPress) {
+            val fallback = withContext(Dispatchers.Main.immediate) {
+                runCatching { node.performAction(AccessibilityNodeInfo.ACTION_CLICK) }.getOrDefault(false)
+            }
+            if (fallback) return true
+        }
+        return false
+    }
+
+    suspend fun longPressElement(element: PromptElement, node: AccessibilityNodeInfo?, durationMs: Long): Boolean {
+        if (tapAt(element.cx.toFloat(), element.cy.toFloat(), durationMs.coerceIn(400L, 2500L))) return true
+        if (node != null) {
+            val fallback = withContext(Dispatchers.Main.immediate) {
+                runCatching { node.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK) }.getOrDefault(false)
+            }
+            if (fallback) return true
+        }
+        return false
+    }
+
+    suspend fun tapCoordinates(x: Int, y: Int): Boolean = withContext(Dispatchers.Main.immediate) {
+        val dm = resources.displayMetrics
+        if (x < 0 || y < 0 || x >= dm.widthPixels || y >= dm.heightPixels) return@withContext false
+        tapAt(x.toFloat(), y.toFloat(), 55L)
+    }
+
+    suspend fun swipe(direction: String, distance: Float): Boolean {
+        val dm = resources.displayMetrics
+        val w = dm.widthPixels.toFloat()
+        val h = dm.heightPixels.toFloat()
+        val travel = distance.coerceIn(0.15f, 0.85f)
+        val startX: Float
+        val startY: Float
+        val endX: Float
+        val endY: Float
+        when (direction) {
+            "down" -> {
+                startX = w * 0.5f
+                startY = h * 0.26f
+                endX = w * 0.5f
+                endY = (startY + h * 0.9f * travel).coerceAtMost(h * 0.88f)
+            }
+
+            "left" -> {
+                startX = w * 0.86f
+                startY = h * 0.5f
+                endX = (startX - w * 0.82f * travel).coerceAtLeast(w * 0.1f)
+                endY = h * 0.5f
+            }
+
+            "right" -> {
+                startX = w * 0.14f
+                startY = h * 0.5f
+                endX = (startX + w * 0.82f * travel).coerceAtMost(w * 0.9f)
+                endY = h * 0.5f
+            }
+
+            else -> { // up: finger moves up, content scrolls down
+                startX = w * 0.5f
+                startY = h * 0.8f
+                endX = w * 0.5f
+                endY = (startY - h * 0.9f * travel).coerceAtLeast(h * 0.12f)
+            }
+        }
+        val path = Path().apply {
+            moveTo(startX, startY)
+            lineTo(endX, endY)
+        }
+        return dispatchStroke(path, 300L)
+    }
+
+    suspend fun globalAction(action: Int): Boolean = withContext(Dispatchers.Main.immediate) {
+        runCatching { performGlobalAction(action) }.getOrDefault(false)
+    }
+
+    suspend fun typeInto(
+        element: PromptElement,
+        node: AccessibilityNodeInfo?,
+        text: String,
+        submit: Boolean,
+    ): ActionResult = withContext(Dispatchers.Main.immediate) {
+        var target = node
+        if (target == null) {
+            return@withContext ActionResult(false, "找不到输入框 [${element.id}]，界面可能已经变化")
+        }
+        if (!target.isEditable) {
+            // Tapping first lets custom text fields (WebView, Flutter, some OEM keyboards) take focus.
+            tapAt(element.cx.toFloat(), element.cy.toFloat(), 55L)
+            delay(280L)
+            val focused = runCatching {
+                rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+            }.getOrNull()
+            if (focused != null) target = focused
+        }
+        runCatching { target.performAction(AccessibilityNodeInfo.ACTION_FOCUS) }
+        val args = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+        }
+        var ok = runCatching { target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args) }.getOrDefault(false)
+        if (!ok) {
+            val original = node
+            if (original != null && original !== target) {
+                runCatching { original.performAction(AccessibilityNodeInfo.ACTION_FOCUS) }
+                ok = runCatching { original.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args) }.getOrDefault(false)
+            }
+        }
+        if (!ok) {
+            return@withContext ActionResult(false, "无法向 [${element.id}] 输入文字（该控件不支持直接设置文本）")
+        }
+        var submitFailed = false
+        if (submit) {
+            val entered = if (Build.VERSION.SDK_INT >= 30) {
+                runCatching {
+                    target.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+                }.getOrDefault(false)
+            } else false
+            if (!entered) submitFailed = true
+        }
+        val message = when {
+            submit && submitFailed -> "已输入文字，但未能触发键盘提交，请点击搜索/发送按钮"
+            submit -> "已输入文字并触发键盘提交"
+            else -> "已在 [${element.id}] 输入文字"
+        }
+        ActionResult(true, message)
+    }
+}

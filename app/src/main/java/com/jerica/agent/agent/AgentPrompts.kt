@@ -1,0 +1,279 @@
+package com.jerica.agent.agent
+
+import com.jerica.agent.model.ChatMessage
+
+/** A pure, Android-free representation of one on-screen element. */
+data class PromptElement(
+    val id: Int,
+    val role: String,
+    val text: String = "",
+    val desc: String = "",
+    val states: List<String> = emptyList(),
+    val cx: Int = 0,
+    val cy: Int = 0,
+    val clickable: Boolean = false,
+    val editable: Boolean = false,
+    val scrollable: Boolean = false,
+    val checkable: Boolean = false,
+)
+
+object AgentPrompts {
+    private fun String.oneLine(max: Int): String =
+        replace(Regex("[\\r\\n\\t]+"), " ").replace(Regex(" {2,}"), " ").trim().let { if (it.length > max) it.take(max) + "…" else it }
+
+    private fun String.inline(max: Int): String =
+        replace("\"", "”").replace(Regex("[\\r\\n\\t]+"), " ").replace(Regex(" {2,}"), " ").trim()
+            .let { if (it.length > max) it.take(max) + "…" else it }
+
+    fun formatElement(e: PromptElement): String {
+        val sb = StringBuilder("[${e.id}] ${e.role}")
+        if (e.role != "密码输入框") {
+            val t = e.text.inline(60)
+            if (t.isNotEmpty()) sb.append(" \"").append(t).append('"')
+        }
+        val d = e.desc.inline(40)
+        if (d.isNotEmpty() && (e.role == "密码输入框" || d != e.text.inline(60))) {
+            sb.append(" desc=\"").append(d).append('"')
+        }
+        if (e.states.isNotEmpty()) sb.append("（").append(e.states.joinToString("，")).append("）")
+        sb.append(" @(").append(e.cx).append(',').append(e.cy).append(')')
+        return sb.toString()
+    }
+
+    fun formatElementCompact(e: PromptElement): String {
+        val sb = StringBuilder("[${e.id}] ${e.role}")
+        if (e.role != "密码输入框") {
+            val t = e.text.inline(36)
+            if (t.isNotEmpty()) sb.append(" \"").append(t).append('"')
+        }
+        val d = e.desc.inline(24)
+        if (d.isNotEmpty() && (e.role == "密码输入框" || d != e.text.inline(36))) {
+            sb.append(" desc=\"").append(d).append('"')
+        }
+        if (e.states.isNotEmpty()) sb.append("（").append(e.states.joinToString("，")).append("）")
+        return sb.toString()
+    }
+
+    /**
+     * Fits elements into a character budget for a secondary-model prompt.
+     * Returns the kept lines and how many elements were omitted.
+     */
+    fun compactElementsForSecondary(
+        elements: List<PromptElement>,
+        maxElements: Int = 70,
+        maxChars: Int = 3500,
+    ): Pair<List<String>, Int> {
+        val lines = ArrayList<String>()
+        var used = 0
+        for (e in elements) {
+            if (lines.size >= maxElements) break
+            val line = formatElementCompact(e)
+            if (lines.isNotEmpty() && used + line.length + 1 > maxChars) break
+            lines.add(line)
+            used += line.length + 1
+        }
+        return lines to (elements.size - lines.size)
+    }
+
+    /**
+     * Shortens an old observation message so it can stay in the history
+     * without eating the context window. The newest observation is never
+     * compacted.
+     */
+    fun compactObservation(text: String, maxChars: Int = 150): String {
+        val lines = text.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        val head = lines.take(3).joinToString(" ")
+        val cut = if (head.length > maxChars) head.take(maxChars).trimEnd() + "…" else head
+        return "$cut（较早步骤的界面元素已省略）"
+    }
+
+    fun screenBudgetChars(secondaryContext: Int, outputTokens: Int): Int {
+        // Rough token/char allowance for Chinese + ASCII UI labels, leaving room
+        // for system prompt and the requested JSON completion.
+        val tokens = (secondaryContext - outputTokens - 380).coerceAtLeast(256)
+        return (tokens * 1.25f).toInt().coerceIn(600, 6000)
+    }
+
+    fun buildSystemPrompt(installedApps: List<String>, width: Int, height: Int): String {
+        val appsText = installedApps.distinct().take(80).joinToString("、").ifBlank { "（未读取到应用列表，可直接尝试应用名称）" }
+        return """
+你是 Jerica，一个运行在安卓手机上的本地 AI 助手。你可以通过无障碍服务查看当前屏幕，并模拟点击、输入、滑动等操作来使用手机上的其他应用，帮用户完成任务。
+
+## 输出格式
+每次只输出一个 JSON 对象，不要输出 Markdown 代码块或 JSON 以外的任何文字。格式：
+{"thought":"我的想法","action":"动作名","args":{...}}
+thought 用中文写你这一步的真实想法（40 字以内，根据当前画面写新的内容，不要照抄 "我的想法"）；action 必须是下面列出的动作之一；args 是该动作的参数对象，没有参数时写 {}。
+
+## 可用动作
+- tap: 点击元素。args: {"id": 12}
+- long_press: 长按元素。args: {"id": 12}
+- type: 在输入框中填入文字（会替换原内容）。args: {"id": 8, "text": "要输入的文字", "submit": false}。submit=true 会尝试触发键盘的搜索/回车键。
+- swipe: 滑动屏幕。args: {"direction": "up|down|left|right", "distance": 0.45}。direction 是手指移动方向：想看下面的内容（列表向下滚动）用 up；想看上面的内容用 down。
+- back / home / recents / notifications: 返回、回桌面、最近任务、通知栏。args 为 {}
+- wait: 等待页面或动画加载。args: {"ms": 1000}
+- open_app: 打开手机上的其他应用。args: {"name": "应用名"}，也可用 {"package": "包名"}
+- open_url: 用浏览器或对应应用打开网页。args: {"url": "https://..."}
+- tap_xy: 点击屏幕坐标，仅在目标没有可点击的元素编号时使用。args: {"x": 540, "y": 1200}
+- ask_user: 信息不足、需要用户选择，或需要用户亲自接管（验证码、密码、人脸识别等）时询问用户。args: {"question": "问题"}
+- finish: 任务完成或确认无法完成时结束，并向用户报告结果。args: {"summary": "给用户的最终答复"}
+
+## 规则
+1. 只能使用【当前界面】列表中出现的元素编号 id，禁止编造 id。点击或输入前先确认编号对应的文字和位置。
+2. 每次只做一个动作。系统会执行动作并返回最新界面，必须根据新界面判断下一步，不要假设操作已经成功。
+3. 用户要求输入的文字必须原样使用。搜索时先输入关键词，再点击“搜索”按钮或设置 submit=true。
+4. 如果当前界面是 Jerica 自己的界面，不要点击其中的元素，也不要用 open_app 打开 Jerica 自己。需要操作手机时，用 open_app 打开用户任务里的目标应用，args 的 name 写应用名称而不是包名；不需要操作手机时直接 finish 回答用户。
+5. 涉及付款、转账、充值、删除、卸载、注销、退出登录、下单购买等敏感操作时，必须先用 ask_user 说明并获得用户明确同意；用户未明确要求时不要执行。
+6. 不要重复无效动作。界面没有变化时，换一个元素、滑动、返回，或使用 ask_user。
+7. 遇到验证码、支付密码、人脸识别或需要用户个人选择时，用 ask_user 请用户接管。
+8. 回答一般知识或无需操作手机的问题时，直接 finish，把完整答案写在 summary 中。
+9. 使用中文思考和回复。finish 的 summary 要简洁、如实说明结果。
+
+## 环境
+屏幕尺寸：${width}×${height} 像素（坐标原点在左上角，x 向右，y 向下）。
+手机上可用的应用（部分）：$appsText
+        """.trimIndent()
+    }
+
+    fun buildObservation(
+        appLabel: String,
+        packageName: String,
+        width: Int,
+        height: Int,
+        elements: List<PromptElement>,
+        isSelf: Boolean,
+        imeVisible: Boolean = false,
+        hasScrollable: Boolean = false,
+        feedback: String? = null,
+        secondaryNote: String? = null,
+        extraNote: String? = null,
+        totalElements: Int = elements.size,
+        maxElements: Int? = null,
+        truncated: Boolean = false,
+        hideAppList: Boolean = false,
+    ): String {
+        val sb = StringBuilder()
+        if (!feedback.isNullOrBlank()) {
+            sb.append("【上一步结果】").append(feedback.oneLine(220)).append("\n")
+        }
+        if (!secondaryNote.isNullOrBlank()) {
+            sb.append("【副模型提示】").append(secondaryNote.oneLine(240)).append("\n")
+        }
+        if (isSelf) {
+            sb.append("【当前界面】这是 Jerica 助手自己的界面，不是目标应用，这里没有可操作元素。")
+            sb.append("需要操作手机时，用 open_app 打开用户任务里的目标应用（name 写应用名称，不要填 Jerica 或包名）；")
+            sb.append("不需要操作手机时直接 finish 回答用户。")
+        } else {
+            sb.append("【当前界面】应用：").append(appLabel.ifBlank { "未知应用" })
+                .append("（").append(packageName.ifBlank { "未知包名" }).append("）")
+                .append("｜屏幕：").append(width).append('×').append(height)
+            if (hasScrollable) sb.append("｜可滚动")
+            if (imeVisible) sb.append("｜输入法已弹出（如遮挡内容，可先 back 收起）")
+            sb.append('\n')
+            val shown = if (maxElements != null) elements.take(maxElements) else elements
+            if (shown.isEmpty()) {
+                sb.append("界面元素：未发现可操作或可读元素。可以尝试 swipe、wait、back，或 open_app 打开目标应用。\n")
+            } else {
+                sb.append("界面元素（格式：[编号] 类型 \"文字\" desc=\"描述\"（状态） @中心坐标）：\n")
+                shown.forEach { sb.append(formatElement(it)).append('\n') }
+                val omitted = if (shown.size < totalElements) totalElements - shown.size else 0
+                if (omitted > 0 || truncated) {
+                    sb.append("（当前界面共 ").append(totalElements).append(" 个元素，以上展示 ").append(shown.size).append(" 个）\n")
+                }
+            }
+        }
+        if (!extraNote.isNullOrBlank()) {
+            sb.append("【系统提示】").append(extraNote.oneLine(300)).append("\n")
+        }
+        return sb.toString().trimEnd()
+    }
+
+    fun buildDistillMessages(
+        goal: String,
+        appLabel: String,
+        elements: List<PromptElement>,
+        maxKeep: Int,
+        budgetChars: Int,
+    ): List<ChatMessage> {
+        val (lines, omitted) = compactElementsForSecondary(elements, maxElements = 90, maxChars = budgetChars)
+        val system = """
+你是手机界面信息筛选助手。根据用户任务，从屏幕元素列表中挑出与任务相关或下一步可能要用的元素。
+只输出一个 JSON 对象，不要输出其他内容：
+{"summary":"一句话概括当前界面（不超过40字）","keep":[元素编号,...],"note":"筛选理由（不超过30字）"}
+要求：
+- keep 必须是最多 $maxKeep 个整数编号，必须来自列表；优先保留完成任务需要的元素，以及与当前步骤相关的导航、按钮和输入框。
+- 如果几乎整个界面都相关，仍只保留最重要的 $maxKeep 个。
+- summary 描述当前应用界面正在显示什么，而不是重复任务。
+        """.trimIndent()
+        val user = buildString {
+            append("用户任务：").append(goal.take(500)).append('\n')
+            append("当前应用：").append(appLabel).append('\n')
+            append("界面元素：\n")
+            lines.forEach { append(it).append('\n') }
+            if (omitted > 0) append("（另有 ").append(omitted).append(" 个元素未列出）\n")
+            append("请输出 JSON。")
+        }
+        return listOf(ChatMessage("system", system), ChatMessage("user", user))
+    }
+
+    fun buildVerifyMessages(
+        goal: String,
+        summary: String,
+        appLabel: String,
+        elements: List<PromptElement>,
+        budgetChars: Int,
+    ): List<ChatMessage> {
+        val (lines, omitted) = compactElementsForSecondary(elements, maxElements = 32, maxChars = budgetChars.coerceAtMost(2200))
+        val system = """
+你是任务验收员。根据用户目标、主助手的完成报告和当前屏幕证据，判断任务是否真的完成。不要臆测，屏幕必须明确支持完成报告。
+只输出一个 JSON 对象，不要输出其他内容：
+{"done":true,"reason":"不超过40字的判断依据"}
+判为未完成的情况：目标要求打开、输入、搜索、发送、设置或修改，但当前屏幕仍停在输入页、旧页面或报错页；或者完成报告与当前屏幕矛盾。
+若屏幕已经显示目标页面或目标结果，判为完成。
+        """.trimIndent()
+        val user = buildString {
+            append("用户目标：").append(goal.take(500)).append('\n')
+            append("主助手完成报告：").append(summary.take(500)).append('\n')
+            append("当前应用：").append(appLabel).append('\n')
+            append("当前屏幕元素：\n")
+            lines.forEach { append(it).append('\n') }
+            if (omitted > 0) append("（另有 ").append(omitted).append(" 个元素未列出）\n")
+            append("请输出 JSON。")
+        }
+        return listOf(ChatMessage("system", system), ChatMessage("user", user))
+    }
+
+    fun buildReflectMessages(
+        goal: String,
+        recentSteps: List<String>,
+        appLabel: String,
+        elements: List<PromptElement>,
+        budgetChars: Int,
+        isSelf: Boolean = false,
+    ): List<ChatMessage> {
+        val (lines, omitted) = compactElementsForSecondary(elements, maxElements = 36, maxChars = budgetChars.coerceAtMost(2400))
+        val selfRule = if (isSelf) {
+            "\n当前屏幕是 Jerica 助手自己的界面，屏幕上没有可操作元素，主助手还没打开目标应用。建议必须是：用 open_app 动作打开目标应用，name 写应用名称（不要写包名，也不要打开 Jerica 自己）。"
+        } else {
+            ""
+        }
+        val system = """
+你是手机操作排障顾问。主助手连续操作后界面没有进展。请根据任务、最近操作和当前界面，指出可能的问题，并给出一个具体、可执行的下一步建议。
+只输出不超过60字的建议文本，不要输出 JSON、Markdown 或解释。$selfRule
+        """.trimIndent()
+        val user = buildString {
+            append("用户目标：").append(goal.take(400)).append('\n')
+            append("最近操作：\n")
+            recentSteps.takeLast(6).forEach { append("- ").append(it.oneLine(120)).append('\n') }
+            append("当前应用：").append(if (isSelf) "Jerica 助手自己的界面" else appLabel).append('\n')
+            if (isSelf) {
+                append("说明：现在是 Jerica 自己的界面，屏幕上没有可操作元素，需要用 open_app 打开目标应用。\n")
+            } else {
+                append("当前界面元素：\n")
+                lines.forEach { append(it).append('\n') }
+                if (omitted > 0) append("（另有 ").append(omitted).append(" 个元素未列出）\n")
+            }
+            append("下一步建议：")
+        }
+        return listOf(ChatMessage("system", system), ChatMessage("user", user))
+    }
+}
