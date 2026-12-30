@@ -251,8 +251,9 @@ Java_com_jerica_agent_model_LlamaNative_nativeLoadModel(
 
     llama_model_params model_params = llama_model_default_params();
     model_params.n_gpu_layers = std::max(-1, static_cast<int>(n_gpu_layers));
-    model_params.use_mmap = use_mmap == JNI_TRUE;
-    model_params.use_mlock = use_mlock == JNI_TRUE;
+    model_params.load_mode = use_mmap == JNI_TRUE
+            ? (use_mlock == JNI_TRUE ? LLAMA_LOAD_MODE_MMAP_MLOCK : LLAMA_LOAD_MODE_MMAP)
+            : (use_mlock == JNI_TRUE ? LLAMA_LOAD_MODE_MLOCK : LLAMA_LOAD_MODE_NONE);
     model_params.check_tensors = false;
 
     LOGI("Loading model %s (n_ctx=%d, threads=%d, batch=%d, gpu_layers=%d, mmap=%d)",
@@ -273,7 +274,7 @@ Java_com_jerica_agent_model_LlamaNative_nativeLoadModel(
     ctx_params.n_threads = session->n_threads;
     ctx_params.n_threads_batch = session->n_threads;
     ctx_params.no_perf = true;
-    ctx_params.flash_attn = false;
+    ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
     ctx_params.abort_callback = session_abort_callback;
     ctx_params.abort_callback_data = session.get();
 
@@ -515,7 +516,7 @@ Java_com_jerica_agent_model_LlamaNative_nativeGenerate(
     llama_sampler * chain = llama_sampler_chain_init(sampler_params);
     if (repeat_penalty > 1.0001f) {
         llama_sampler_chain_add(chain, llama_sampler_init_penalties(
-                64, repeat_penalty, 0.0f, 0.0f));
+                llama_vocab_n_tokens(session->vocab), 64, repeat_penalty, 0.0f, 0.0f));
     }
     if (temperature <= 0.01f) {
         llama_sampler_chain_add(chain, llama_sampler_init_greedy());
@@ -685,8 +686,7 @@ Java_com_jerica_agent_model_VisionNative_nativeLoad(
 
     llama_model_params model_params = llama_model_default_params();
     model_params.n_gpu_layers = std::max(-1, static_cast<int>(n_gpu_layers));
-    model_params.use_mmap = true;
-    model_params.use_mlock = false;
+    model_params.load_mode = LLAMA_LOAD_MODE_MMAP;
     model_params.check_tensors = false;
 
     LOGI("Loading vision model %s (n_ctx=%d, threads=%d, batch=%d, gpu_layers=%d)",
@@ -707,7 +707,7 @@ Java_com_jerica_agent_model_VisionNative_nativeLoad(
     ctx_params.n_threads = session->n_threads;
     ctx_params.n_threads_batch = session->n_threads;
     ctx_params.no_perf = true;
-    ctx_params.flash_attn = false;
+    ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
     session->ctx = llama_init_from_model(session->model, ctx_params);
     if (session->ctx == nullptr) {
         llama_model_free(session->model);
@@ -900,7 +900,7 @@ Java_com_jerica_agent_model_VisionNative_nativeGenerate(
     sampler_params.no_perf = true;
     llama_sampler * sampler = llama_sampler_chain_init(sampler_params);
     if (repeat_penalty > 1.0001f) {
-        llama_sampler_chain_add(sampler, llama_sampler_init_penalties(64, repeat_penalty, 0.0f, 0.0f));
+        llama_sampler_chain_add(sampler, llama_sampler_init_penalties(llama_vocab_n_tokens(session->vocab), 64, repeat_penalty, 0.0f, 0.0f));
     }
     if (temperature <= 0.01f) {
         llama_sampler_chain_add(sampler, llama_sampler_init_greedy());
