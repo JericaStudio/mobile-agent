@@ -229,8 +229,8 @@ object AgentPrompts {
         }
         if (isSelf) {
             sb.append("【当前界面】这是 Jerica 助手自己的界面，不是目标应用，这里没有可操作元素。")
-            sb.append("需要操作手机时，用 open_app 打开用户任务里的目标应用（name 写应用名称，不要填 Jerica 或包名）；")
-            sb.append("不需要操作手机时直接 finish 回答用户。")
+            sb.append("只有用户目标确实要求打开或操作其他应用时，才使用 open_app，并提供 args.name 或 args.package；")
+            sb.append("如果用户是在询问信息、寻求解释或要求直接回答，不要打开应用，使用 finish。")
         } else {
             sb.append("【当前界面】应用：").append(appLabel.ifBlank { "未知应用" })
                 .append("（").append(packageName.ifBlank { "未知包名" }).append("）")
@@ -240,7 +240,7 @@ object AgentPrompts {
             sb.append('\n')
             val shown = if (maxElements != null) elements.take(maxElements) else elements
             if (shown.isEmpty()) {
-                sb.append("界面元素：未发现可操作或可读元素。可以尝试 swipe、wait、back，或 open_app 打开目标应用。\n")
+                sb.append("界面元素：未发现可操作或可读元素。只有用户目标确实要求操作其他应用时才使用 open_app；普通问答、设备信息查询或解释请求应直接 finish。\n")
             } else {
                 sb.append("界面元素（格式：[编号] 类型 \"文字\" desc=\"描述\"（状态）[属性] @中心坐标）：\n")
                 shown.forEach { sb.append(formatElement(it)).append('\n') }
@@ -249,6 +249,14 @@ object AgentPrompts {
                     sb.append("（当前界面共 ").append(totalElements).append(" 个元素，以上展示 ").append(shown.size).append(" 个）\n")
                 }
             }
+        }
+        // Repeat device-version routing in the newest observation so generic
+        // empty-screen guidance cannot override the system prompt.
+        val asksAndroidVersion = Regex(
+            "(?i)(安卓|android).{0,12}(版本|version)|(版本|version).{0,12}(安卓|android)",
+        ).containsMatchIn(goal.orEmpty())
+        if (asksAndroidVersion) {
+            sb.append("\\n【任务约束】这是设备信息问答，不是手机操作任务。直接使用系统提示中的【设备信息】回答，并输出 finish；禁止输出 open_app、tap、swipe 等操作动作。")
         }
         if (!extraNote.isNullOrBlank()) {
             sb.append("【系统提示】").append(extraNote.oneLine(300)).append("\n")
