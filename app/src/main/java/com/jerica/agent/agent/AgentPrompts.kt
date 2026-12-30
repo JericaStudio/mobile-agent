@@ -149,7 +149,13 @@ object AgentPrompts {
                 "user" -> if (content.startsWith("【较早步骤摘要】")) {
                     content.take(700)
                 } else {
-                    "界面：${compactObservation(content, 180)}"
+                    val lines = content.lines().map { it.trim() }.filter { it.isNotEmpty() }
+                    val useful = lines.filterNot {
+                        it.startsWith("【用户任务】") || it.startsWith("【任务边界】")
+                    }
+                    val head = (useful.ifEmpty { lines }).take(3).joinToString(" ")
+                    val compact = if (head.length > 180) head.take(180).trimEnd() + "…" else head
+                    "界面：$compact"
                 }
                 else -> null
             }
