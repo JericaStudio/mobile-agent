@@ -245,6 +245,7 @@ object AgentPrompts {
 11. 元素后的（状态）表示不可用、已勾选、未勾选、已选中、输入中或聚焦；[属性] 表示可点击、可输入、可滚动、可长按或可勾选。需要查看当前屏幕外的内容时，在 [可滚动] 区域上用 swipe 滑动，不要假设看不到的内容。
 12. 严格遵守用户目标的范围。用户只要求打开应用或进入指定页面时，一旦当前屏幕明确显示目标页面（结合应用名称、页面标题和界面元素判断），立即输出 finish；不得继续点击目标页面内的签到、领取奖励、浇水、施肥、做任务、广告或其他功能，也不得把“进入页面”扩展成“完成页面内所有活动”。
 13. 每次准备 tap、long_press、swipe 或其他操作前，先检查：这个动作是否仍然是到达用户目标所必需的？如果目标已经到达，必须 finish；如果页面只是加载中，可以 wait 后重新观察，不要连续盲目点击。
+14. 如果当前界面没有任何可读取元素或文字，不得猜测元素编号、坐标或执行 tap、long_press、type、tap_xy；只有观察明确显示可滚动区域时才可 swipe。先 wait 重新观察；仍无法读取时使用 ask_user 请求用户接管，或 finish 如实说明限制。
 
 ## 环境
 屏幕尺寸：${width}×${height} 像素（坐标原点在左上角，x 向右，y 向下）。
@@ -295,7 +296,7 @@ object AgentPrompts {
             sb.append('\n')
             val shown = if (maxElements != null) elements.take(maxElements) else elements
             if (shown.isEmpty()) {
-                sb.append("界面元素：未发现可操作或可读元素。只有用户目标确实要求操作其他应用时才使用 open_app；普通问答、设备信息查询或解释请求应直接 finish。\n")
+                sb.append("界面元素：未发现可操作或可读元素。禁止 tap、long_press、type 和 tap_xy，不得猜测元素编号或坐标；只有明确显示可滚动区域时才可 swipe。可以先 wait 重新观察；仍无信息时应 ask_user 请求用户接管，或 finish 如实说明无法读取页面。\\n")
             } else {
                 sb.append("界面元素（格式：[编号] 类型 \"文字\" desc=\"描述\"（状态）[属性] @中心坐标）：\n")
                 shown.forEach { sb.append(formatElement(it)).append('\n') }
