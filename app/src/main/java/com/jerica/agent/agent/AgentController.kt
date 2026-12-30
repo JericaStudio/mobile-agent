@@ -1296,8 +1296,47 @@ class AgentController(
         var inferenceMs = SystemClock.elapsedRealtime() - visionStart
         var visual = try {
             VisionObservationParser.parse(rawVision, visionWidth, visionHeight, maxElements = 8)
-        } catch (t: Throwable) {
-            throw ModelException("视觉模型输出无法解析：${t.message ?: "JSON 格式错误"}")
+        } catch (firstError: Throwable) {
+            // A vision model can occasionally answer in prose or stop before it
+            // emits the opening JSON object. Retry once with a shorter, explicit
+            // JSON-only request on the same frame instead of failing the whole task.
+            val preview = rawVision.take(220).replace("\\n", " ").replace("\\r", " ")
+            Log.w(
+                TAG,
+                "vision_parse_retry reason=invalid_json outputChars=${rawVision.length} " +
+                    "error=${firstError.message ?: "unknown"} preview=${preview}",
+            )
+            val retryMessages = listOf(
+                ChatMessage(
+                    "system",
+                    """你是屏幕识别器。只输出一个合法 JSON 对象，不要解释、Markdown 或代码围栏。
+                    格式：{"screen_summary":"页面简述","has_scrollable":false,"visible_texts":[],"elements":[{"id":0,"role":"按钮","text":"文字","cx":100,"cy":100,"clickable":true}]}
+                    最多 6 个元素和 6 条文字。坐标为截图像素。没有可确认的控件就返回空数组。""".trimIndent(),
+                ),
+                ChatMessage(
+                    "user",
+                    "请重新识别这张手机截图。任务：${goal.take(240)}。重点：${visionHint?.take(120).orEmpty()}。只返回完整 JSON。",
+                ),
+            )
+            rawVision = models.vision.generate(
+                messages = retryMessages,
+                imageJpeg = jpeg,
+                config = GenerationConfig(maxTokens = 320, temperature = 0f, topP = 1f),
+            )
+            inferenceMs += SystemClock.elapsedRealtime() - visionStart - inferenceMs
+            try {
+                VisionObservationParser.parse(rawVision, visionWidth, visionHeight, maxElements = 8)
+            } catch (retryError: Throwable) {
+                val retryPreview = rawVision.take(220).replace("\\n", " ").replace("\\r", " ")
+                Log.e(
+                    TAG,
+                    "vision_parse_failed outputChars=${rawVision.length} " +
+                        "error=${retryError.message ?: "unknown"} preview=${retryPreview}",
+                )
+                throw ModelException(
+                    "视觉模型重试后仍无法解析 JSON：${retryError.message ?: "格式错误"}；输出：${retryPreview}",
+                )
+            }
         }
         // A focused miss must not leave the agent blind. Retry once on the same
         // frame with a compact general scan, and only then report an empty screen.
