@@ -4,13 +4,13 @@ project("jerica_llama" C CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# Only build the core llama library. Tools, server, tests and common utilities
-# are not needed by the on-device JNI bridge.
+# Build the llama.cpp core and the multimodal library used by Qwen3-VL.
 set(LLAMA_BUILD_COMMON OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_SERVER OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_MTMD ON CACHE BOOL "" FORCE)
 set(LLAMA_CURL OFF CACHE BOOL "" FORCE)
 set(LLAMA_OPENSSL OFF CACHE BOOL "" FORCE)
 
@@ -26,4 +26,4 @@ add_subdirectory(llama.cpp)
 
 add_library(jerica_llama SHARED llama_jni.cpp)
 target_compile_options(jerica_llama PRIVATE -O3 -fexceptions -frtti)
-target_link_libraries(jerica_llama PRIVATE llama android log)
+target_link_libraries(jerica_llama PRIVATE llama mtmd android log)
