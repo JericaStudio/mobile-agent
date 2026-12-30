@@ -343,7 +343,7 @@ object AgentPrompts {
             recentSteps.takeLast(6).forEach { append("- ").append(it.oneLine(120)).append('\n') }
             append("当前应用：").append(if (isSelf) "Jerica 助手自己的界面" else appLabel).append('\n')
             if (isSelf) {
-                append("说明：现在是 Jerica 自己的界面，屏幕上没有可操作元素。只有用户目标确实要求操作其他应用时才使用 open_app；普通问答或无需操作手机的请求应 finish。\\n")
+                append("说明：现在是 Jerica 自己的界面，屏幕上没有可操作元素。只有用户目标确实要求操作其他应用时才使用 open_app；普通问答或无需操作手机的请求应 finish。\n")
             } else {
                 append("当前界面元素：\n")
                 lines.forEach { append(it).append('\n') }
