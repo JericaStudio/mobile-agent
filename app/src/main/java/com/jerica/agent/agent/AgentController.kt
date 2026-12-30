@@ -1318,12 +1318,13 @@ class AgentController(
                     "请重新识别这张手机截图。任务：${goal.take(240)}。重点：${visionHint?.take(120).orEmpty()}。只返回完整 JSON。",
                 ),
             )
+            val retryStart = SystemClock.elapsedRealtime()
             rawVision = models.vision.generate(
                 messages = retryMessages,
                 imageJpeg = jpeg,
                 config = GenerationConfig(maxTokens = 320, temperature = 0f, topP = 1f),
             )
-            inferenceMs += SystemClock.elapsedRealtime() - visionStart - inferenceMs
+            inferenceMs += SystemClock.elapsedRealtime() - retryStart
             try {
                 VisionObservationParser.parse(rawVision, visionWidth, visionHeight, maxElements = 8)
             } catch (retryError: Throwable) {
