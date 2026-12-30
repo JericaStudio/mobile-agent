@@ -188,6 +188,7 @@ class AgentPromptsTest {
             goal = goal,
         )
         assertTrue(observation.contains("【用户任务】$goal"))
+        assertTrue(observation.contains("目标页面一旦显示就立即 finish"))
         assertTrue(observation.indexOf("【用户任务】") < observation.indexOf("【当前界面】"))
     }
 
