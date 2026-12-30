@@ -4,6 +4,7 @@ import android.accessibilityservice.AccessibilityService
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.SystemClock
 import android.util.Log
 import com.jerica.agent.MainActivity
@@ -259,11 +260,16 @@ class AgentController(
         models.primary.ensureLoaded()
 
         val dm = service.resources.displayMetrics
-        val installed = withContext(Dispatchers.Default) { apps.promptLabels(70) }
+        val installed = withContext(Dispatchers.Default) { apps.promptLabels(32) }
         conversation.add(
             ChatMessage(
                 "system",
-                AgentPrompts.buildSystemPrompt(installed, dm.widthPixels.coerceAtLeast(1), dm.heightPixels.coerceAtLeast(1)),
+                AgentPrompts.buildSystemPrompt(
+                    installed,
+                    dm.widthPixels.coerceAtLeast(1),
+                    dm.heightPixels.coerceAtLeast(1),
+                    androidVersion = "${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})",
+                ),
             ),
         )
         // The very first user turn carries the actual task goal. It sits right
@@ -400,8 +406,19 @@ class AgentController(
                     )
                     return
                 }
-                pendingFeedback = "你上一条输出无法解析为动作（${parsed.reason}）。请只输出一个 JSON 对象，例如 " +
-                    "{\"thought\":\"简短想法\",\"action\":\"tap\",\"args\":{\"id\":3}}，不要输出 Markdown 或 JSON 以外的任何文字。"
+                val asksAndroidVersion = Regex(
+                    "(?i)(android|安卓|系统).{0,10}(版本|version)|(版本|version).{0,10}(android|安卓|系统)",
+                ).containsMatchIn(goal)
+                pendingFeedback = if (
+                    parsed.reason.contains("open_app 需要") && asksAndroidVersion
+                ) {
+                    "上一次错误地选择了 open_app，且缺少应用参数。用户只是在询问本机安卓版本；" +
+                        "设备信息已提供：Android ${Build.VERSION.RELEASE}（API ${Build.VERSION.SDK_INT}）。" +
+                        "不要打开任何应用，直接使用 finish，args.summary 写出版本。"
+                } else {
+                    "你上一条输出无法解析为动作（${parsed.reason}）。请修正具体错误，只输出一个 JSON 对象；" +
+                        "如果是 open_app，必须提供 args.name 或 args.package，不能留空。"
+                }
                 continue
             }
             parseFailures = 0
@@ -416,7 +433,7 @@ class AgentController(
             // --- 5. ask_user: pause until the human replies ------------------
             if (action.type == ActionType.ASK_USER) {
                 val question = args.rawString("question")?.trim().orEmpty().ifBlank { "请告诉 Jerica 下一步该怎么做？" }
-                conversation.add(ChatMessage("assistant", action.canonicalJson))
+                conversation.add(ChatMessage("assistant", raw.trim().take(1200)))
                 val qid = ++requestSeq
                 timeline.add(
                     TimelineItem(
