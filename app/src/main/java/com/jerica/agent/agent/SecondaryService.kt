@@ -201,6 +201,7 @@ class SecondaryService(
  */
 internal fun shouldVerifyFinish(
     summary: String,
+    appLabel: String,
     elements: List<PromptElement>,
     visibleTexts: List<String>,
     previousRejections: Int,
@@ -218,7 +219,7 @@ internal fun shouldVerifyFinish(
             yield(element.desc)
         }
     }.map { it.replace(Regex("\\s+"), " ").trim() }
-        .filter { it.length >= 2 && it !in genericLabels }
+        .filter { it.length >= 3 && it != appLabel && it !in genericLabels }
         .distinct()
 
     // With no readable screen evidence, do not trust a completion claim alone.
