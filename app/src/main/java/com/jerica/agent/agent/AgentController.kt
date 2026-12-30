@@ -288,6 +288,7 @@ class AgentController(
         var secondaryNote: String? = null
         var systemNote: String? = null
         var secondaryBlocked = false
+        var emptyScreenReflectedPackage: String? = null
         val recentSteps = ArrayList<String>()
 
         while (isActive) {
@@ -311,6 +312,43 @@ class AgentController(
             val settings = settingsStore.settings.value
             var secondaryUsable = settings.secondaryEnabled &&
                 !settings.secondaryModelPath.isNullOrBlank() && !secondaryBlocked
+
+            if (snapshot.elements.isNotEmpty() || snapshot.visibleTexts.isNotEmpty()) {
+                emptyScreenReflectedPackage = null
+            } else if (!snapshot.isSelf && secondaryUsable &&
+                emptyScreenReflectedPackage != snapshot.packageName
+            ) {
+                emptyScreenReflectedPackage = snapshot.packageName
+                updateLive { it.copy(phase = AgentPhase.REFLECTING, headline = "页面没有可读取内容，副模型正在诊断…") }
+                val advice = withContext(Dispatchers.Default) {
+                    secondary.reflect(
+                        goal,
+                        recentSteps + "第 $step 步：当前应用页面没有可读取的无障碍元素或文字，无法可靠判断操作目标",
+                        snapshot.appLabel,
+                        snapshot.elements,
+                        isSelf = snapshot.isSelf,
+                    )
+                }
+                val err = secondary.consumeError()
+                if (err != null) {
+                    secondaryBlocked = true
+                    secondaryUsable = false
+                    notice("副模型暂时不可用", "$err。本次任务将只使用主模型继续。", ok = false)
+                }
+                if (!advice.isNullOrBlank()) {
+                    secondaryNote = "当前页面没有可读取的元素或文字。副模型建议：$advice"
+                    timeline.add(
+                        TimelineItem(
+                            kind = TimelineKind.NOTICE,
+                            title = "页面观察异常：副模型诊断",
+                            body = advice,
+                            meta = "应用：${snapshot.appLabel}（${snapshot.packageName}）",
+                            ok = false,
+                            step = step,
+                        ),
+                    )
+                }
+            }
 
             var elementsForPrompt = snapshot.elements
             var distillNote: String? = null
