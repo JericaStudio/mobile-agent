@@ -23,19 +23,17 @@ data class PromptElement(
 )
 
 object AgentPrompts {
-    /** Upper bound for one primary-model reply (long chain-of-thought + final answer). */
-    const val PRIMARY_MAX_NEW_TOKENS = 1536
+    /** Upper bound for one primary-model reply; actions should be concise JSON. */
+    const val PRIMARY_MAX_NEW_TOKENS = 512
 
     /**
-     * Reply budget for the primary model at a given context size. The old fixed
-     * 360-token cap cut off longer thinking and final answers; this reserves
-     * enough room for reasoning while leaving the prompt room it needs.
+     * Keeps local inference responsive while reserving enough room for a short
+     * action rationale, the JSON arguments, or a concise final answer.
      */
     fun primaryReplyTokens(contextSize: Int): Int = when {
-        contextSize >= 4096 -> PRIMARY_MAX_NEW_TOKENS
-        contextSize >= 3072 -> 1024
-        contextSize >= 2048 -> 512
-        else -> 384
+        contextSize >= 3072 -> PRIMARY_MAX_NEW_TOKENS
+        contextSize >= 2048 -> 384
+        else -> 256
     }.coerceAtMost((contextSize - 384).coerceAtLeast(128))
 
     private fun String.oneLine(max: Int): String =
@@ -159,7 +157,7 @@ object AgentPrompts {
 ## 输出格式
 每次只输出一个 JSON 对象，不要输出 Markdown 代码块或 JSON 以外的任何文字。格式：
 {"thought":"我的想法","action":"动作名","args":{...}}
-- thought：用中文写出你这一步的完整思考过程（思维链），建议 80～250 字。按“目标与进度 → 当前界面 → 下一步计划 → 风险检查”展开，可以分点；必须根据当前画面写新内容，不要照抄 "我的想法"，也不要省略思考过程。
+- thought：用中文写一句简短的操作依据（建议 10～40 字），只说明当前界面证据和下一步动作；不要输出详细思维链，不要照抄 "我的想法"。
 - action：必须是下面列出的动作之一。
 - args：该动作的参数对象，没有参数时写 {}。
 
