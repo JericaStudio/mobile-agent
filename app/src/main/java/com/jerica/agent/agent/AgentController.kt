@@ -847,7 +847,7 @@ class AgentController(
             keepRecentMessages = 4,
             maxSummaryChars = 900,
         )
-        if (compacted.size < full.size) {
+        if (compacted != full) {
             full.clear()
             full.addAll(compacted)
             promptTokens = tokens(full)
