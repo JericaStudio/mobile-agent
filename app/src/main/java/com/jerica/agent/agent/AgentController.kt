@@ -387,6 +387,11 @@ class AgentController(
             val parsed = ActionParser.parse(raw)
             if (parsed is ActionParseResult.Failure) {
                 parseFailures++
+                Log.w(
+                    TAG,
+                    "action_parse_failed attempt=$parseFailures step=$step reason=${parsed.reason} " +
+                        "rawChars=${raw.length} rawSnippet=${(parsed.rawSnippet ?: raw).replace(Regex("\\\\s+"), " ").take(240)}",
+                )
                 conversation.add(ChatMessage("assistant", raw.trim().take(1200)))
                 timeline.add(
                     TimelineItem(
@@ -406,19 +411,10 @@ class AgentController(
                     )
                     return
                 }
-                val asksAndroidVersion = Regex(
-                    "(?i)(android|安卓|系统).{0,10}(版本|version)|(版本|version).{0,10}(android|安卓|系统)",
-                ).containsMatchIn(goal)
-                pendingFeedback = if (
-                    parsed.reason.contains("open_app 需要") && asksAndroidVersion
-                ) {
-                    "上一次错误地选择了 open_app，且缺少应用参数。用户只是在询问本机安卓版本；" +
-                        "设备信息已提供：Android ${Build.VERSION.RELEASE}（API ${Build.VERSION.SDK_INT}）。" +
-                        "不要打开任何应用，直接使用 finish，args.summary 写出版本。"
-                } else {
-                    "你上一条输出无法解析为动作（${parsed.reason}）。请修正具体错误，只输出一个 JSON 对象；" +
-                        "如果是 open_app，必须提供 args.name 或 args.package，不能留空。"
-                }
+                pendingFeedback =
+                    "你上一条输出无法解析为动作（${parsed.reason}）。请根据用户原始目标重新判断是否需要操作手机；" +
+                    "只有用户明确要求打开某个具体应用时才能使用 open_app，并且 args.name 或 args.package 至少一个非空。" +
+                    "如果这是信息问答或解释请求，请直接使用 finish 回答，不要为了执行工具而虚构应用。"
                 continue
             }
             parseFailures = 0
