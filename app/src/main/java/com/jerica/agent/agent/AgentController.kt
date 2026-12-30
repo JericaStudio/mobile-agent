@@ -1268,7 +1268,7 @@ class AgentController(
                 只输出一个 JSON 对象，不要 Markdown、代码围栏或解释文字。
                 格式：
                 {"screen_summary":"简短描述","has_scrollable":false,"visible_texts":["相关可见文字"],"elements":[{"id":0,"role":"按钮","text":"按钮文字","desc":"","center_x":120,"center_y":240,"clickable":true,"editable":false,"scrollable":false,"long_clickable":false,"enabled":true}]}
-                优先识别用户任务和主模型视觉提示直接相关的控件，不要罗列无关导航项、装饰图标或整屏文字。
+                通常优先识别用户任务和主模型视觉提示直接相关的控件，不要罗列无关导航项、装饰图标或整屏文字；若用户消息明确要求备用完整扫描，则改为识别当前页面最明显的真实控件。
                 最多返回 12 个相关元素和 12 条相关可见文字；若目标确实不存在，返回空数组，不得猜测或用无关元素凑数。
                 坐标必须使用当前缩放截图的像素坐标。id 从 0 连续递增。只报告截图中真实可见且坐标明确的控件。
                 """.trimIndent(),
