@@ -418,15 +418,18 @@ Java_com_jerica_agent_model_LlamaNative_nativeGenerate(
     llama_memory_t mem = llama_get_memory(session->ctx);
 
     // Reuse the KV cache for the longest common prefix with the previous prompt.
+    const auto cache_match_start = std::chrono::steady_clock::now();
     size_t common = 0;
     const size_t shared_limit = std::min(tokens.size(), session->cached_prompt.size());
     while (common < shared_limit && tokens[common] == session->cached_prompt[common]) {
         ++common;
     }
+    const auto cache_match_end = std::chrono::steady_clock::now();
     if (common >= tokens.size()) {
         // We still need logits for the last prompt token.
         common = tokens.size() - 1;
     }
+    const auto cache_trim_start = std::chrono::steady_clock::now();
     if (common > 0) {
         if (!llama_memory_seq_rm(mem, 0, static_cast<llama_pos>(common), -1)) {
             LOGE("seq_rm failed, clearing KV cache");
@@ -436,12 +439,15 @@ Java_com_jerica_agent_model_LlamaNative_nativeGenerate(
     if (common == 0) {
         llama_memory_clear(mem, true);
     }
+    const auto cache_trim_end = std::chrono::steady_clock::now();
     const size_t cache_hit_tokens = common;
     const size_t cache_miss_tokens = tokens.size() - common;
     session->cached_prompt.clear();
 
     const auto prefill_start = std::chrono::steady_clock::now();
+    const auto batch_alloc_start = std::chrono::steady_clock::now();
     llama_batch batch = llama_batch_init(static_cast<int32_t>(session->n_batch), 0, 1);
+    const auto batch_alloc_end = std::chrono::steady_clock::now();
     bool prompt_ok = true;
     for (size_t offset = common; offset < tokens.size();) {
         if (session->cancel.load(std::memory_order_relaxed)) {
@@ -504,6 +510,11 @@ Java_com_jerica_agent_model_LlamaNative_nativeGenerate(
     std::string pending;
     const auto decode_start = std::chrono::steady_clock::now();
     int generated_tokens = 0;
+    // Keep successfully decoded assistant tokens in the prefix cache. The next
+    // chat-template prompt contains the previous assistant message verbatim;
+    // its tokenized prefix can therefore reuse these KV entries as well.
+    std::vector<llama_token> generated_cache_tokens;
+    generated_cache_tokens.reserve(static_cast<size_t>(max_new));
 
     auto emit_pending = [&](bool flush_all) -> bool {
         if (pending.empty()) return true;
@@ -554,8 +565,16 @@ Java_com_jerica_agent_model_LlamaNative_nativeGenerate(
             LOGW("llama_decode failed during generation (rc=%d)", rc);
             break;
         }
+        // The sampled token is now resident in the KV cache. Only record it
+        // after llama_decode succeeds; the final sampled token is intentionally
+        // omitted because it is not decoded by this loop.
+        generated_cache_tokens.push_back(id);
     }
     emit_pending(true);
+    session->cached_prompt.insert(
+            session->cached_prompt.end(),
+            generated_cache_tokens.begin(),
+            generated_cache_tokens.end());
     const auto decode_end = std::chrono::steady_clock::now();
 
     if (chain != nullptr) llama_sampler_free(chain);
@@ -567,12 +586,16 @@ Java_com_jerica_agent_model_LlamaNative_nativeGenerate(
     };
     const double prefill_seconds = std::max(0.001, ms(prefill_start, prefill_end) / 1000.0);
     const double decode_seconds = std::max(0.001, ms(decode_start, decode_end) / 1000.0);
-    LOGI("INFER prompt_chars=%zu prompt_tokens=%zu tokenize_ms=%lld cache_hit=%zu cache_miss=%zu prefill_ms=%lld prefill_tps=%.2f generated_tokens=%d decode_ms=%lld decode_tps=%.2f threads=%d batch=%d total_ms=%lld",
+    LOGI("INFER prompt_chars=%zu prompt_tokens=%zu tokenize_ms=%lld cache_hit=%zu cache_miss=%zu cache_match_ms=%lld cache_trim_ms=%lld batch_alloc_ms=%lld prefill_ms=%lld prefill_tps=%.2f generated_tokens=%d cache_extend=%zu decode_ms=%lld decode_tps=%.2f threads=%d batch=%d total_ms=%lld",
          prompt.size(), tokens.size(), static_cast<long long>(ms(tokenize_start, tokenize_end)),
          cache_hit_tokens, cache_miss_tokens,
+         static_cast<long long>(ms(cache_match_start, cache_match_end)),
+         static_cast<long long>(ms(cache_trim_start, cache_trim_end)),
+         static_cast<long long>(ms(batch_alloc_start, batch_alloc_end)),
          static_cast<long long>(ms(prefill_start, prefill_end)),
          cache_miss_tokens / prefill_seconds,
-         generated_tokens, static_cast<long long>(ms(decode_start, decode_end)),
+         generated_tokens, generated_cache_tokens.size(),
+         static_cast<long long>(ms(decode_start, decode_end)),
          generated_tokens / decode_seconds,
          session->n_threads, session->n_batch,
          static_cast<long long>(ms(total_start, decode_end)));
