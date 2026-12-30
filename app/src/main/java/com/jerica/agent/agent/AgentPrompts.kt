@@ -125,6 +125,52 @@ object AgentPrompts {
     }
 
     /**
+     * Replaces old interaction turns with one compact summary while keeping
+     * the system prompt, original task, and newest two interaction pairs.
+     * Call only when the prompt is over budget; the returned history should be
+     * persisted by the caller so its prefix remains stable on later turns.
+     */
+    fun compactConversationHistory(
+        messages: List<ChatMessage>,
+        keepRecentMessages: Int = 4,
+        maxSummaryChars: Int = 900,
+    ): List<ChatMessage> {
+        if (messages.size <= 2 + keepRecentMessages) return messages
+        val keepCount = keepRecentMessages.coerceAtLeast(2)
+        val keepFrom = (messages.size - keepCount).coerceAtLeast(2)
+        if (keepFrom <= 2) return messages
+
+        val oldMessages = messages.subList(2, keepFrom)
+        val summaryLines = oldMessages.mapNotNull { message ->
+            val content = message.content.trim()
+            if (content.isBlank()) return@mapNotNull null
+            when (message.role) {
+                "assistant" -> "动作：${content.replace(Regex("[\\r\\n\\t]+"), " ").take(180)}"
+                "user" -> if (content.startsWith("【较早步骤摘要】")) {
+                    content.take(700)
+                } else {
+                    "界面：${compactObservation(content, 180)}"
+                }
+                else -> null
+            }
+        }.takeLast(8)
+
+        val summary = buildString {
+            append("【较早步骤摘要】以下内容仅用于了解此前进度，当前界面以最新观察为准。\\n")
+            summaryLines.forEach { append(it).append('\\n') }
+        }.trimEnd().let {
+            if (it.length > maxSummaryChars) it.take(maxSummaryChars).trimEnd() + "…"
+            else it
+        }
+        return buildList(messages.size - keepFrom + 3) {
+            add(messages[0])
+            add(messages[1])
+            add(ChatMessage("user", summary))
+            addAll(messages.subList(keepFrom, messages.size))
+        }
+    }
+
+    /**
      * Shortens an old observation message so it can stay in the history
      * without eating the context window. The newest observation is never
      * compacted.
