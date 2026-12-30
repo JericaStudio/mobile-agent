@@ -41,7 +41,6 @@ class AgentPromptsTest {
         assertTrue(
             shouldVerifyFinish(
                 summary = "任务完成",
-                appLabel = "支付宝",
                 elements = elements,
                 visibleTexts = visible,
                 previousRejections = 0,
