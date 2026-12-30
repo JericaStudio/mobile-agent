@@ -26,19 +26,30 @@ elseif(JERICA_GPU_BACKEND STREQUAL "VULKAN")
         message(FATAL_ERROR "Android NDK path is unavailable; cannot locate Android Vulkan headers/library.")
     endif()
 
-    # NDK API 24 provides the Android Vulkan loader stub; app minSdk is 28.
-    set(_jerica_vulkan_include "${_jerica_android_ndk}/toolchains/llvm/prebuilt/windows-x86_64/sysroot/usr/include")
+    # Use Vulkan SDK headers (including Vulkan-Hpp); link only the Android NDK loader stub.
+    if(NOT DEFINED ENV{VULKAN_SDK} OR "$ENV{VULKAN_SDK}" STREQUAL "")
+        message(FATAL_ERROR "VULKAN_SDK environment variable is required for Vulkan headers and shader tools.")
+    endif()
+    file(TO_CMAKE_PATH "$ENV{VULKAN_SDK}" _jerica_vulkan_sdk)
+    set(_jerica_vulkan_sdk_include "${_jerica_vulkan_sdk}/Include")
+    set(_jerica_android_sysroot_include "${_jerica_android_ndk}/toolchains/llvm/prebuilt/windows-x86_64/sysroot/usr/include")
     set(_jerica_vulkan_library "${_jerica_android_ndk}/toolchains/llvm/prebuilt/windows-x86_64/sysroot/usr/lib/aarch64-linux-android/24/libvulkan.so")
-    if(NOT EXISTS "${_jerica_vulkan_include}/vulkan/vulkan.h")
-        message(FATAL_ERROR "Android NDK Vulkan headers not found: ${_jerica_vulkan_include}/vulkan/vulkan.h")
+
+    if(NOT EXISTS "${_jerica_android_sysroot_include}/vulkan/vulkan.h")
+        message(FATAL_ERROR "Android NDK Vulkan C headers not found: ${_jerica_android_sysroot_include}/vulkan/vulkan.h")
+    endif()
+    if(NOT EXISTS "${_jerica_vulkan_sdk_include}/vulkan/vulkan.hpp")
+        message(FATAL_ERROR "Vulkan SDK Vulkan-Hpp header not found: ${_jerica_vulkan_sdk_include}/vulkan/vulkan.hpp")
     endif()
     if(NOT EXISTS "${_jerica_vulkan_library}")
         message(FATAL_ERROR "Android NDK Vulkan loader stub not found: ${_jerica_vulkan_library}")
     endif()
 
-    # Do not let FindVulkan select the Windows SDK loader library.
-    set(Vulkan_INCLUDE_DIR "${_jerica_vulkan_include}" CACHE PATH "" FORCE)
+    # FindVulkan must use SDK headers but the Android NDK loader, never the Windows loader.
+    set(Vulkan_INCLUDE_DIR "${_jerica_vulkan_sdk_include}" CACHE PATH "" FORCE)
     set(Vulkan_LIBRARY "${_jerica_vulkan_library}" CACHE FILEPATH "" FORCE)
+    message(STATUS "Jerica Vulkan headers: ${Vulkan_INCLUDE_DIR}")
+    message(STATUS "Jerica Android Vulkan loader: ${Vulkan_LIBRARY}")
 elseif(JERICA_GPU_BACKEND STREQUAL "CPU")
     set(GGML_OPENCL OFF CACHE BOOL "" FORCE)
     set(GGML_VULKAN OFF CACHE BOOL "" FORCE)
