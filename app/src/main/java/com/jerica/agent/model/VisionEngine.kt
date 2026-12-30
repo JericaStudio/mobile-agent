@@ -1,6 +1,7 @@
 package com.jerica.agent.model
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -37,8 +38,8 @@ class VisionEngine {
         freeLocked()
         LlamaRuntime.ensureBackend()
         val gpuLayers = if (useGpu && LlamaNative.nativeGpuAvailable()) -1 else 0
-        val loaded = withContext(Dispatchers.IO) {
-            try {
+        val loaded = withContext(Dispatchers.IO + NonCancellable) {
+            val h = try {
                 VisionNative.nativeLoad(
                     modelPath = model.absolutePath,
                     mmprojPath = mmproj.absolutePath,
@@ -62,12 +63,15 @@ class VisionEngine {
                     nGpuLayers = 0,
                 )
             }
+            if (h != 0L) {
+                handle = h
+                loadedModelPath = model.absolutePath
+                loadedMmprojPath = mmproj.absolutePath
+                loadedGpuRequested = useGpu
+            }
+            h
         }
         check(loaded != 0L) { "视觉模型初始化失败" }
-        handle = loaded
-        loadedModelPath = model.absolutePath
-        loadedMmprojPath = mmproj.absolutePath
-        loadedGpuRequested = useGpu
     }
 
     suspend fun generate(
@@ -110,6 +114,6 @@ class VisionEngine {
         loadedModelPath = null
         loadedMmprojPath = null
         loadedGpuRequested = false
-        if (old != 0L) withContext(Dispatchers.IO) { runCatching { VisionNative.nativeFree(old) } }
+        if (old != 0L) withContext(Dispatchers.IO + NonCancellable) { runCatching { VisionNative.nativeFree(old) } }
     }
 }
