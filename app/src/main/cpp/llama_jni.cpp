@@ -205,6 +205,20 @@ bool session_abort_callback(void * data) {
     return session != nullptr && session->cancel.load(std::memory_order_relaxed);
 }
 
+void log_backend_devices() {
+    const size_t count = ggml_backend_dev_count();
+    LOGI("backend_device_count=%zu", count);
+    for (size_t i = 0; i < count; ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        if (dev == nullptr) continue;
+        LOGI("backend_device index=%zu name=%s type=%d description=%s",
+             i,
+             ggml_backend_dev_name(dev),
+             static_cast<int>(ggml_backend_dev_type(dev)),
+             ggml_backend_dev_description(dev));
+    }
+}
+
 } // namespace
 
 extern "C" {
@@ -215,6 +229,7 @@ Java_com_jerica_agent_model_LlamaNative_nativeBackendInit(JNIEnv *, jobject) {
         llama_log_set(android_log_callback, nullptr);
         llama_backend_init();
         LOGI("llama.cpp backend initialised: %s", llama_print_system_info());
+        log_backend_devices();
     }
 }
 
