@@ -10,7 +10,7 @@ import org.junit.Test
 class ModelCatalogTest {
 
     @Test
-    fun everyOptionDownloadsFromTheMirrorWithPinnedFileNameAndSize() {
+    fun everyOptionUsesTheMirrorAndHasKnownOrExplicitlyUnknownSize() {
         assertTrue(ModelCatalog.allOptions.size >= 5)
         for (option in ModelCatalog.allOptions) {
             assertEquals(
@@ -18,7 +18,7 @@ class ModelCatalogTest {
                 option.downloadUrl,
             )
             assertTrue(option.downloadUrl.startsWith("https://hf-mirror.com/"))
-            assertTrue("size of ${option.id}", option.sizeBytes > 100_000_000L)
+            assertTrue("size of ${option.id}", option.sizeBytes == -1L || option.sizeBytes > 100_000_000L)
             assertTrue(option.fileName.endsWith(".gguf"))
             assertTrue(option.quant.isNotBlank())
             assertTrue(option.displayName.isNotBlank())
@@ -65,7 +65,7 @@ class ModelCatalogTest {
     }
 
     @Test
-    fun pinnedSizesMatchTheMirrorContentLengths() {
+    fun pinnedTextModelSizesMatchTheMirrorContentLengths() {
         // These sizes are verified against hf-mirror.com Content-Length and are
         // used to validate that a download finished completely.
         assertEquals(491_400_032L, ModelCatalog.qwen05b.sizeBytes)
@@ -74,6 +74,10 @@ class ModelCatalogTest {
         assertEquals(4_683_074_240L, ModelCatalog.qwen7b.sizeBytes)
         assertEquals(2_019_377_696L, ModelCatalog.llama3b.sizeBytes)
         assertEquals(807_694_464L, ModelCatalog.llama1b.sizeBytes)
+        // Hugging Face's UI rounds the two Qwen3-VL files; the downloader
+        // discovers Content-Length at runtime rather than inventing a byte count.
+        assertEquals(-1L, ModelCatalog.visionModel.sizeBytes)
+        assertEquals(-1L, ModelCatalog.visionMmproj.sizeBytes)
     }
 
     @Test

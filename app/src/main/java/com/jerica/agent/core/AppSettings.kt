@@ -76,7 +76,9 @@ class SettingsStore(context: Context) {
             confirmSensitive = prefs.getBoolean(KEY_CONFIRM_SENSITIVE, defaults.confirmSensitive),
             secondaryEnabled = prefs.getBoolean(KEY_SECONDARY_ENABLED, defaults.secondaryEnabled),
             gpuAcceleration = prefs.getBoolean(KEY_GPU_ACCELERATION, defaults.gpuAcceleration),
-            visualModeEnabled = prefs.getBoolean(KEY_VISUAL_MODE, defaults.visualModeEnabled),
+            visualModeEnabled = prefs.getBoolean(KEY_VISUAL_MODE, defaults.visualModeEnabled) &&
+                validPath(prefs.getString(KEY_VISION_PATH, null)) != null &&
+                validPath(prefs.getString(KEY_VISION_MMPROJ_PATH, null)) != null,
         )
     }
 
