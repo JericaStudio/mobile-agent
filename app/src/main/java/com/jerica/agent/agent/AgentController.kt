@@ -1288,16 +1288,37 @@ class AgentController(
             ),
         )
         val visionStart = SystemClock.elapsedRealtime()
-        val rawVision = models.vision.generate(
+        var rawVision = models.vision.generate(
             messages = visionMessages,
             imageJpeg = jpeg,
             config = GenerationConfig(maxTokens = 192, temperature = 0.1f, topP = 0.9f),
         )
-        val inferenceMs = SystemClock.elapsedRealtime() - visionStart
-        val visual = try {
+        var inferenceMs = SystemClock.elapsedRealtime() - visionStart
+        var visual = try {
             VisionObservationParser.parse(rawVision, visionWidth, visionHeight, maxElements = 16)
         } catch (t: Throwable) {
             throw ModelException("视觉模型输出无法解析：${t.message ?: "JSON 格式错误"}")
+        }
+        // A focused miss must not leave the agent blind. Retry once on the same
+        // frame with a compact general scan, and only then report an empty screen.
+        if (!visionHint.isNullOrBlank() && visual.elements.isEmpty() && visual.visibleTexts.isEmpty()) {
+            Log.w(TAG, "vision_fallback reason=empty_focused_result hintChars=${visionHint.length}")
+            val fallbackStart = SystemClock.elapsedRealtime()
+            val fallbackMessages = visionMessages.dropLast(1) + ChatMessage(
+                "user",
+                "定向识别未找到目标。请重新检查整张截图，概括当前页面，并返回最多 8 个最明显、真实可见的可操作控件及关键文字。不要猜测坐标。任务：${goal.take(300)}",
+            )
+            rawVision = models.vision.generate(
+                messages = fallbackMessages,
+                imageJpeg = jpeg,
+                config = GenerationConfig(maxTokens = 160, temperature = 0.1f, topP = 0.9f),
+            )
+            inferenceMs += SystemClock.elapsedRealtime() - fallbackStart
+            visual = try {
+                VisionObservationParser.parse(rawVision, visionWidth, visionHeight, maxElements = 16)
+            } catch (t: Throwable) {
+                throw ModelException("视觉模型备用识别输出无法解析：${t.message ?: "JSON 格式错误"}")
+            }
         }
         val mappedElements = visual.elements.map { element ->
             element.copy(
