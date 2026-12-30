@@ -422,7 +422,7 @@ class AgentController(
             Log.d(
                 TAG,
                 "action_decision step=$step action=${action.type.wire} args=${action.args} " +
-                    "thought=\\"${action.thought.replace(Regex("\\s+"), " ").take(160)}\\" " +
+                    "thought=\"${action.thought.replace(Regex("\\s+"), " ").take(160)}\" " +
                     "screen=${snapshot.appLabel} package=${snapshot.packageName} elements=${snapshot.elements.size}",
             )
             val args = action.args
