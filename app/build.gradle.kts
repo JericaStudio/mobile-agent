@@ -11,7 +11,7 @@ plugins {
 // and the Android NDK sysroot for target headers/libraries (configured in CMake).
 val openClLoaderFile = file("src/main/jniLibs/arm64-v8a/libOpenCL.so")
 val jericaGpuBackend = providers.gradleProperty("jericaGpuBackend").orElse("CPU").get().uppercase()
-val vulkanSdk = providers.environmentVariable("VULKAN_SDK").orNull?.let(::file)
+val vulkanSdk = providers.environmentVariable("VULKAN_SDK").orNull?.let { file(it) }
 if (jericaGpuBackend !in setOf("CPU", "OPENCL", "VULKAN")) {
     throw GradleException("Unsupported jericaGpuBackend=$jericaGpuBackend. Use CPU, OPENCL, or VULKAN.")
 }
