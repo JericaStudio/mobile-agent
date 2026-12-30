@@ -108,6 +108,40 @@ class AgentPromptsTest {
     }
 
     @Test
+    fun compactConversationHistoryPreservesStablePrefixAndRecentTurns() {
+        val messages = listOf(
+            ChatMessage("system", "固定系统提示"),
+            ChatMessage("user", "固定原始任务"),
+            ChatMessage("user", "旧界面观察一"),
+            ChatMessage("assistant", """{"action":"tap","args":{"id":1}}"""),
+            ChatMessage("user", "旧界面观察二"),
+            ChatMessage("assistant", """{"action":"wait","args":{"ms":500}}"""),
+            ChatMessage("user", "最近界面观察三"),
+            ChatMessage("assistant", """{"action":"tap","args":{"id":3}}"""),
+            ChatMessage("user", "当前界面观察四"),
+        )
+        val compacted = AgentPrompts.compactConversationHistory(messages)
+
+        assertEquals("固定系统提示", compacted[0].content)
+        assertEquals("固定原始任务", compacted[1].content)
+        assertTrue(compacted[2].content.startsWith("【较早步骤摘要】"))
+        assertTrue(compacted[2].content.contains("旧界面观察一"))
+        assertTrue(compacted[2].content.contains("tap"))
+        assertEquals(messages.takeLast(4), compacted.takeLast(4))
+        assertEquals(7, compacted.size)
+    }
+
+    @Test
+    fun compactConversationHistoryLeavesShortHistoryUnchanged() {
+        val messages = listOf(
+            ChatMessage("system", "固定系统提示"),
+            ChatMessage("user", "固定原始任务"),
+            ChatMessage("user", "当前观察"),
+        )
+        assertEquals(messages, AgentPrompts.compactConversationHistory(messages))
+    }
+
+    @Test
     fun systemPromptListsAppsAndRoleRules() {
         val prompt = AgentPrompts.buildSystemPrompt(listOf("设置", "相机", "微信"), 1080, 2400)
         assertTrue(prompt.contains("设置、相机、微信"))
