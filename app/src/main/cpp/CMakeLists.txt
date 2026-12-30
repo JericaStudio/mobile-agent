@@ -35,8 +35,17 @@ elseif(JERICA_GPU_BACKEND STREQUAL "VULKAN")
     set(_jerica_android_sysroot_include "${_jerica_android_ndk}/toolchains/llvm/prebuilt/windows-x86_64/sysroot/usr/include")
     # Match the Vulkan loader stub to the app's Android API level. Older stubs may
     # omit core entry points used by the Vulkan backend (for example vkGetPhysicalDeviceFeatures2).
-    set(_jerica_vulkan_api_level "${CMAKE_SYSTEM_VERSION}")
+    # Android Gradle passes ANDROID_PLATFORM as "android-N"; CMAKE_SYSTEM_VERSION can
+    # be rewritten by the Android toolchain, so prefer the explicit platform value.
+    if(DEFINED ANDROID_PLATFORM AND "${ANDROID_PLATFORM}" MATCHES "^android-([0-9]+)$")
+        set(_jerica_vulkan_api_level "${CMAKE_MATCH_1}")
+    elseif(DEFINED CMAKE_SYSTEM_VERSION AND "${CMAKE_SYSTEM_VERSION}" MATCHES "^[0-9]+$" AND NOT "${CMAKE_SYSTEM_VERSION}" STREQUAL "1")
+        set(_jerica_vulkan_api_level "${CMAKE_SYSTEM_VERSION}")
+    else()
+        message(FATAL_ERROR "Cannot determine Android API level for Vulkan loader stub (ANDROID_PLATFORM='${ANDROID_PLATFORM}', CMAKE_SYSTEM_VERSION='${CMAKE_SYSTEM_VERSION}').")
+    endif()
     set(_jerica_vulkan_library "${_jerica_android_ndk}/toolchains/llvm/prebuilt/windows-x86_64/sysroot/usr/lib/aarch64-linux-android/${_jerica_vulkan_api_level}/libvulkan.so")
+    message(STATUS "Jerica Android Vulkan API level: ${_jerica_vulkan_api_level}")
 
     if(NOT EXISTS "${_jerica_android_sysroot_include}/vulkan/vulkan.h")
         message(FATAL_ERROR "Android NDK Vulkan C headers not found: ${_jerica_android_sysroot_include}/vulkan/vulkan.h")
