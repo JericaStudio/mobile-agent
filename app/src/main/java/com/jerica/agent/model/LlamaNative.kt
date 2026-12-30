@@ -10,12 +10,14 @@ object LlamaNative {
     }
 
     external fun nativeBackendInit()
+    external fun nativeGpuAvailable(): Boolean
 
     external fun nativeLoadModel(
         path: String,
         nCtx: Int,
         nThreads: Int,
         nBatch: Int,
+        nGpuLayers: Int,
         useMmap: Boolean,
         useMlock: Boolean,
     ): Long

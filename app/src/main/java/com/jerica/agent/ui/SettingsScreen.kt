@@ -1,5 +1,6 @@
 package com.jerica.agent.ui
 
+import android.os.Build
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -62,6 +63,7 @@ import com.jerica.agent.model.nameFor
 import com.jerica.agent.model.pathFor
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
+import java.io.File
 
 @Composable
 fun SettingsScreen(
@@ -129,6 +131,26 @@ fun SettingsScreen(
                 onOpenLink = { onOpenLink(ModelLinks.SECONDARY) },
             )
 
+            SectionTitle("视觉模型（可选）")
+            ModelRoleCard(
+                role = ModelRole.VISION,
+                status = modelFileStatus(settings.visionModelPath),
+                importState = importState,
+                settings = settings,
+                controller = controller,
+                onImport = { onImportModel(ModelRole.VISION) },
+                onOpenLink = { onOpenLink("https://hf-mirror.com/Qwen/Qwen3-VL-2B-Instruct-GGUF") },
+            )
+            ModelRoleCard(
+                role = ModelRole.VISION_PROJECTOR,
+                status = modelFileStatus(settings.visionMmprojPath),
+                importState = importState,
+                settings = settings,
+                controller = controller,
+                onImport = { onImportModel(ModelRole.VISION_PROJECTOR) },
+                onOpenLink = { onOpenLink("https://hf-mirror.com/Qwen/Qwen3-VL-2B-Instruct-GGUF") },
+            )
+
             SettingCard(
                 title = "主模型上下文",
                 subtitle = "越大能记住越多步骤和界面元素，但占用更多内存。修改后会在下次推理时自动重新加载模型。",
@@ -163,6 +185,62 @@ fun SettingsScreen(
                     label = { if (it == 0) "自动" else "$it" },
                     onSelect = { value -> controller.settingsStore.update { it.copy(threads = value) } },
                 )
+            }
+
+            SettingCard(
+                title = "视觉识别模式",
+                subtitle = "开启后通过无障碍截图 + Qwen3-VL 识别界面，不再用无障碍节点作为屏幕内容来源。每次操作后都会重新截图；视觉模型或截图失败时任务会明确停止，不会偷偷切回节点模式。",
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = if (settings.visualModeEnabled) "截图视觉识别" else "无障碍节点识别",
+                        color = JericaColors.Text,
+                        fontSize = 14.sp,
+                    )
+                    Switch(
+                        checked = settings.visualModeEnabled,
+                        enabled = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                            !settings.visionModelPath.isNullOrBlank() &&
+                            !settings.visionMmprojPath.isNullOrBlank(),
+                        onCheckedChange = { enabled ->
+                            controller.settingsStore.update { it.copy(visualModeEnabled = enabled) }
+                        },
+                    )
+                }
+                if (settings.visionModelPath.isNullOrBlank() || settings.visionMmprojPath.isNullOrBlank()) {
+                    Text(
+                        "请先分别下载视觉模型和 mmproj 文件，再开启视觉模式。",
+                        color = JericaColors.Muted,
+                        fontSize = 12.sp,
+                    )
+                }
+            }
+
+            SettingCard(
+                title = "GPU 加速（实验）",
+                subtitle = "尝试将模型层卸载到手机 GPU。Adreno 740 尚未验证；未检测到可用 GPU 后端或 GPU 加载失败时会自动使用 CPU。修改后重新加载模型。",
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = if (settings.gpuAcceleration) "尝试 GPU" else "仅使用 CPU",
+                        color = JericaColors.Text,
+                        fontSize = 14.sp,
+                    )
+                    Switch(
+                        checked = settings.gpuAcceleration,
+                        onCheckedChange = { enabled ->
+                            controller.settingsStore.update { it.copy(gpuAcceleration = enabled) }
+                        },
+                    )
+                }
             }
 
             SectionTitle("执行")
@@ -334,6 +412,11 @@ fun SettingsScreen(
 
 private fun AppSettings.delayMsClosest(): Int = delayOptions.minByOrNull { kotlin.math.abs(it - stepDelayMs) } ?: stepDelayMs
 
+private fun modelFileStatus(path: String?): ModelStatus {
+    val file = path?.let { File(it) }?.takeIf { it.isFile && it.length() > 0L }
+    return file?.let { ModelStatus.Unloaded(it) } ?: ModelStatus.NotConfigured
+}
+
 @Composable
 private fun JericaColors.switchColors() = SwitchDefaults.colors(
     checkedThumbColor = OnPrimary,
@@ -361,12 +444,14 @@ private fun ModelRoleCard(
         ModelStatus.NotConfigured -> ChipInfo("未导入", JericaColors.Muted)
         is ModelStatus.Unloaded -> ChipInfo("已导入 · 待加载", JericaColors.Accent)
         is ModelStatus.Loading -> ChipInfo("加载中…", JericaColors.Accent)
-        is ModelStatus.Ready -> ChipInfo("已就绪", JericaColors.Primary)
+        is ModelStatus.Ready -> ChipInfo(if (status.gpuEnabled) "已就绪 · GPU尝试" else "已就绪 · CPU", JericaColors.Primary)
         is ModelStatus.Failed -> ChipInfo("加载失败", JericaColors.Danger)
     }
     val recommendation = when (role) {
         ModelRole.PRIMARY -> "推荐：Qwen2.5-3B-Instruct Q4_K_M（约 1.96 GB）；内存较小可选 Qwen2.5-1.5B-Instruct Q4_K_M（约 1.04 GB）。点上方按钮可直接从 hf-mirror.com 镜像下载，也可导入本地文件。"
         ModelRole.SECONDARY -> "推荐：Qwen2.5-0.5B-Instruct Q4_K_M（约 469 MB）；内存充裕也可选 Qwen2.5-1.5B-Instruct Q4_K_M（约 1.04 GB）。"
+        ModelRole.VISION -> "推荐：Qwen3-VL-2B-Instruct Q4_K_M（约 1.11 GB）。视觉模式必须同时下载下面的 mmproj 文件。"
+        ModelRole.VISION_PROJECTOR -> "必需配套文件：mmproj-Qwen3VL-2B-Instruct-Q8_0.gguf（约 445 MB）。必须与上面的 Qwen3-VL-2B 模型配套。"
     }
     val paused = (importState as? ModelImportState.Paused)?.takeIf { it.role == role }
     val pausedOption = paused?.let { ModelCatalog.find(role, it.fileName) }
@@ -504,7 +589,15 @@ private fun ModelRoleCard(
             if (configured) {
                 Spacer(Modifier.width(8.dp))
                 OutlinedButton(
-                    onClick = { scope.launch { controller.models.engine(role).unload() } },
+                    onClick = {
+                        scope.launch {
+                            if (role == ModelRole.PRIMARY || role == ModelRole.SECONDARY) {
+                                controller.models.engine(role).unload()
+                            } else {
+                                controller.models.vision.unload()
+                            }
+                        }
+                    },
                     enabled = importing == null && status !is ModelStatus.Loading,
                     shape = RoundedCornerShape(12.dp),
                     border = androidx.compose.foundation.BorderStroke(1.dp, JericaColors.Outline),

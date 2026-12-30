@@ -15,6 +15,10 @@ data class AppSettings(
     val primaryModelName: String? = null,
     val secondaryModelPath: String? = null,
     val secondaryModelName: String? = null,
+    val visionModelPath: String? = null,
+    val visionModelName: String? = null,
+    val visionMmprojPath: String? = null,
+    val visionMmprojName: String? = null,
     val primaryContext: Int = 4096,
     val secondaryContext: Int = 4096,
     /** 0 = automatic. */
@@ -23,6 +27,10 @@ data class AppSettings(
     val stepDelayMs: Int = 900,
     val confirmSensitive: Boolean = true,
     val secondaryEnabled: Boolean = true,
+    /** Try to offload model layers to a detected GPU backend; CPU remains the fallback. */
+    val gpuAcceleration: Boolean = false,
+    /** Use screenshot + vision model instead of accessibility-node observations. */
+    val visualModeEnabled: Boolean = false,
 ) {
     val primaryContextOptions: List<Int> get() = listOf(2048, 4096, 6144, 8192)
     val secondaryContextOptions: List<Int> get() = listOf(2048, 4096, 8192)
@@ -53,6 +61,10 @@ class SettingsStore(context: Context) {
             primaryModelName = prefs.getString(KEY_PRIMARY_NAME, null)?.takeIf { prefs.getString(KEY_PRIMARY_PATH, null) != null },
             secondaryModelPath = validPath(prefs.getString(KEY_SECONDARY_PATH, null)) ?: defaults.secondaryModelPath,
             secondaryModelName = prefs.getString(KEY_SECONDARY_NAME, null)?.takeIf { prefs.getString(KEY_SECONDARY_PATH, null) != null },
+            visionModelPath = validPath(prefs.getString(KEY_VISION_PATH, null)),
+            visionModelName = prefs.getString(KEY_VISION_NAME, null)?.takeIf { validPath(prefs.getString(KEY_VISION_PATH, null)) != null },
+            visionMmprojPath = validPath(prefs.getString(KEY_VISION_MMPROJ_PATH, null)),
+            visionMmprojName = prefs.getString(KEY_VISION_MMPROJ_NAME, null)?.takeIf { validPath(prefs.getString(KEY_VISION_MMPROJ_PATH, null)) != null },
             primaryContext = prefs.getInt(KEY_PRIMARY_CTX, defaults.primaryContext)
                 .takeIf { it in defaults.primaryContextOptions } ?: defaults.primaryContext,
             secondaryContext = prefs.getInt(KEY_SECONDARY_CTX, defaults.secondaryContext)
@@ -63,6 +75,8 @@ class SettingsStore(context: Context) {
             stepDelayMs = prefs.getInt(KEY_DELAY, defaults.stepDelayMs).coerceIn(300, 3000),
             confirmSensitive = prefs.getBoolean(KEY_CONFIRM_SENSITIVE, defaults.confirmSensitive),
             secondaryEnabled = prefs.getBoolean(KEY_SECONDARY_ENABLED, defaults.secondaryEnabled),
+            gpuAcceleration = prefs.getBoolean(KEY_GPU_ACCELERATION, defaults.gpuAcceleration),
+            visualModeEnabled = prefs.getBoolean(KEY_VISUAL_MODE, defaults.visualModeEnabled),
         )
     }
 
@@ -72,6 +86,10 @@ class SettingsStore(context: Context) {
             .putString(KEY_PRIMARY_NAME, s.primaryModelName)
             .putString(KEY_SECONDARY_PATH, s.secondaryModelPath)
             .putString(KEY_SECONDARY_NAME, s.secondaryModelName)
+            .putString(KEY_VISION_PATH, s.visionModelPath)
+            .putString(KEY_VISION_NAME, s.visionModelName)
+            .putString(KEY_VISION_MMPROJ_PATH, s.visionMmprojPath)
+            .putString(KEY_VISION_MMPROJ_NAME, s.visionMmprojName)
             .putInt(KEY_PRIMARY_CTX, s.primaryContext)
             .putInt(KEY_SECONDARY_CTX, s.secondaryContext)
             .putInt(KEY_THREADS, s.threads)
@@ -79,6 +97,8 @@ class SettingsStore(context: Context) {
             .putInt(KEY_DELAY, s.stepDelayMs)
             .putBoolean(KEY_CONFIRM_SENSITIVE, s.confirmSensitive)
             .putBoolean(KEY_SECONDARY_ENABLED, s.secondaryEnabled)
+            .putBoolean(KEY_GPU_ACCELERATION, s.gpuAcceleration)
+            .putBoolean(KEY_VISUAL_MODE, s.visualModeEnabled)
             .apply()
     }
 
@@ -95,5 +115,7 @@ class SettingsStore(context: Context) {
         const val KEY_DELAY = "step_delay"
         const val KEY_CONFIRM_SENSITIVE = "confirm_sensitive"
         const val KEY_SECONDARY_ENABLED = "secondary_enabled"
+        const val KEY_GPU_ACCELERATION = "gpu_acceleration"
+        const val KEY_VISUAL_MODE = "visual_mode"
     }
 }

@@ -18,9 +18,15 @@ data class ScreenSnapshot(
     val hasScrollable: Boolean,
     val visibleTexts: List<String>,
     val truncated: Boolean,
+    /** True when the observation was built from a screenshot, not accessibility nodes. */
+    val visualMode: Boolean = false,
+    val visualSummary: String = "",
+    /** Hash of the last JPEG frame; used for visual-mode stability polling. */
+    val visualFrameHash: Int = 0,
 ) {
     fun signature(): String = buildString {
         append(packageName).append("|scroll=").append(hasScrollable).append('|')
+        if (visualMode) append("visualFrame=").append(visualFrameHash).append('|')
         for (e in elements.take(60)) {
             append(e.id).append(':').append(e.role).append(':').append(e.text.take(24))
                 .append(':').append(e.states.joinToString(","))

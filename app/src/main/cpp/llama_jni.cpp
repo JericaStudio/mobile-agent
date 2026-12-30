@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "llama.h"
+#include "ggml-backend.h"
 
 #define TAG "JericaLlama"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
@@ -217,6 +218,20 @@ Java_com_jerica_agent_model_LlamaNative_nativeBackendInit(JNIEnv *, jobject) {
     }
 }
 
+JNIEXPORT jboolean JNICALL
+Java_com_jerica_agent_model_LlamaNative_nativeGpuAvailable(JNIEnv *, jobject) {
+    const size_t count = ggml_backend_dev_count();
+    for (size_t i = 0; i < count; ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        if (dev != nullptr && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+            LOGI("GPU backend device available: %s", ggml_backend_dev_name(dev));
+            return JNI_TRUE;
+        }
+    }
+    LOGW("No GPU backend device registered; CPU inference will be used");
+    return JNI_FALSE;
+}
+
 JNIEXPORT jlong JNICALL
 Java_com_jerica_agent_model_LlamaNative_nativeLoadModel(
         JNIEnv * env,
@@ -225,6 +240,7 @@ Java_com_jerica_agent_model_LlamaNative_nativeLoadModel(
         jint n_ctx,
         jint n_threads,
         jint n_batch,
+        jint n_gpu_layers,
         jboolean use_mmap,
         jboolean use_mlock) {
     const std::string path = jstring_to_utf8(env, jpath);
@@ -234,13 +250,14 @@ Java_com_jerica_agent_model_LlamaNative_nativeLoadModel(
     session->n_batch = std::max(32, std::min(static_cast<int>(n_batch), session->n_ctx));
 
     llama_model_params model_params = llama_model_default_params();
-    model_params.n_gpu_layers = 0;
+    model_params.n_gpu_layers = std::max(-1, static_cast<int>(n_gpu_layers));
     model_params.use_mmap = use_mmap == JNI_TRUE;
     model_params.use_mlock = use_mlock == JNI_TRUE;
     model_params.check_tensors = false;
 
-    LOGI("Loading model %s (n_ctx=%d, threads=%d, batch=%d, mmap=%d)",
-         path.c_str(), session->n_ctx, session->n_threads, session->n_batch, use_mmap ? 1 : 0);
+    LOGI("Loading model %s (n_ctx=%d, threads=%d, batch=%d, gpu_layers=%d, mmap=%d)",
+         path.c_str(), session->n_ctx, session->n_threads, session->n_batch,
+         model_params.n_gpu_layers, use_mmap ? 1 : 0);
     session->model = llama_model_load_from_file(path.c_str(), model_params);
     if (session->model == nullptr) {
         throw_illegal_state(env, "无法加载模型文件（文件损坏、格式不支持或内存不足）");
@@ -612,6 +629,353 @@ Java_com_jerica_agent_model_LlamaNative_nativeGenerate(
          generated_tokens / decode_seconds,
          session->n_threads, session->n_batch,
          static_cast<long long>(ms(total_start, decode_end)));
+    return utf8_to_jstring(env, full);
+}
+
+} // extern "C"
+
+
+// ---------------------------------------------------------------------------
+// Multimodal vision session (Qwen3-VL via libmtmd).
+// Kept separate from text sessions: image chunks use M-RoPE positions and
+// cannot safely share the text-only prefix cache.
+// ---------------------------------------------------------------------------
+
+#include "mtmd.h"
+#include "mtmd-helper.h"
+
+namespace {
+
+struct JericaVisionSession {
+    llama_model * model = nullptr;
+    llama_context * ctx = nullptr;
+    mtmd_context * mtmd = nullptr;
+    const llama_vocab * vocab = nullptr;
+    int n_batch = 0;
+    int n_threads = 0;
+    std::atomic<bool> cancel{false};
+    std::mutex mutex;
+};
+
+} // namespace
+
+extern "C" {
+
+JNIEXPORT jlong JNICALL
+Java_com_jerica_agent_model_VisionNative_nativeLoad(
+        JNIEnv * env, jobject,
+        jstring jmodel_path, jstring jmmproj_path,
+        jint n_ctx, jint n_threads, jint n_batch, jint n_gpu_layers) {
+    const std::string model_path = jstring_to_utf8(env, jmodel_path);
+    const std::string mmproj_path = jstring_to_utf8(env, jmmproj_path);
+    if (model_path.empty() || mmproj_path.empty()) {
+        throw_illegal_state(env, "视觉模型或 mmproj 路径为空");
+        return 0;
+    }
+
+    if (!g_backend_initialized.exchange(true)) {
+        llama_log_set(android_log_callback, nullptr);
+        llama_backend_init();
+        LOGI("llama.cpp backend initialised: %s", llama_print_system_info());
+    }
+
+    auto session = std::make_unique<JericaVisionSession>();
+    session->n_threads = std::max(1, static_cast<int>(n_threads));
+    session->n_batch = std::max(32, std::min(static_cast<int>(n_batch), static_cast<int>(n_ctx)));
+
+    llama_model_params model_params = llama_model_default_params();
+    model_params.n_gpu_layers = std::max(-1, static_cast<int>(n_gpu_layers));
+    model_params.use_mmap = true;
+    model_params.use_mlock = false;
+    model_params.check_tensors = false;
+
+    LOGI("Loading vision model %s (n_ctx=%d, threads=%d, batch=%d, gpu_layers=%d)",
+         model_path.c_str(), static_cast<int>(n_ctx), session->n_threads,
+         session->n_batch, model_params.n_gpu_layers);
+    session->model = llama_model_load_from_file(model_path.c_str(), model_params);
+    if (session->model == nullptr) {
+        throw_illegal_state(env, "无法加载视觉语言模型（文件损坏、GPU 后端不可用或内存不足）");
+        return 0;
+    }
+    session->vocab = llama_model_get_vocab(session->model);
+
+    llama_context_params ctx_params = llama_context_default_params();
+    ctx_params.n_ctx = static_cast<uint32_t>(std::max(1024, static_cast<int>(n_ctx)));
+    ctx_params.n_batch = static_cast<uint32_t>(session->n_batch);
+    ctx_params.n_ubatch = static_cast<uint32_t>(session->n_batch);
+    ctx_params.n_seq_max = 1;
+    ctx_params.n_threads = session->n_threads;
+    ctx_params.n_threads_batch = session->n_threads;
+    ctx_params.no_perf = true;
+    ctx_params.flash_attn = false;
+    session->ctx = llama_init_from_model(session->model, ctx_params);
+    if (session->ctx == nullptr) {
+        llama_model_free(session->model);
+        session->model = nullptr;
+        throw_illegal_state(env, "无法创建视觉模型上下文（内存不足）");
+        return 0;
+    }
+
+    mtmd_context_params mtmd_params = mtmd_context_params_default();
+    mtmd_params.use_gpu = n_gpu_layers != 0;
+    mtmd_params.n_threads = session->n_threads;
+    mtmd_params.print_timings = true;
+    session->mtmd = mtmd_init_from_file(mmproj_path.c_str(), session->model, mtmd_params);
+    if (session->mtmd == nullptr || !mtmd_support_vision(session->mtmd)) {
+        if (session->mtmd != nullptr) mtmd_free(session->mtmd);
+        llama_free(session->ctx);
+        llama_model_free(session->model);
+        throw_illegal_state(env, "无法加载视觉投影模型 mmproj，或该文件不支持图像输入");
+        return 0;
+    }
+
+    LOGI("Vision model ready (n_ctx=%u, vision=1, gpu_layers=%d)",
+         llama_n_ctx(session->ctx), model_params.n_gpu_layers);
+    return reinterpret_cast<jlong>(session.release());
+}
+
+JNIEXPORT void JNICALL
+Java_com_jerica_agent_model_VisionNative_nativeFree(JNIEnv *, jobject, jlong handle) {
+    auto * session = reinterpret_cast<JericaVisionSession *>(handle);
+    if (session == nullptr) return;
+    {
+        std::lock_guard<std::mutex> lock(session->mutex);
+        session->cancel.store(true);
+        if (session->mtmd != nullptr) mtmd_free(session->mtmd);
+        if (session->ctx != nullptr) llama_free(session->ctx);
+        if (session->model != nullptr) llama_model_free(session->model);
+        session->mtmd = nullptr;
+        session->ctx = nullptr;
+        session->model = nullptr;
+    }
+    delete session;
+}
+
+JNIEXPORT void JNICALL
+Java_com_jerica_agent_model_VisionNative_nativeCancel(JNIEnv *, jobject, jlong handle) {
+    auto * session = reinterpret_cast<JericaVisionSession *>(handle);
+    if (session != nullptr) session->cancel.store(true);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_jerica_agent_model_VisionNative_nativeGenerate(
+        JNIEnv * env, jobject, jlong handle,
+        jobjectArray jroles, jobjectArray jcontents, jbyteArray jimage,
+        jint max_tokens, jfloat temperature, jfloat top_p, jint top_k,
+        jfloat repeat_penalty, jint seed, jobject callback) {
+    auto * session = reinterpret_cast<JericaVisionSession *>(handle);
+    if (session == nullptr || session->ctx == nullptr || session->mtmd == nullptr) {
+        throw_illegal_state(env, "视觉模型会话未初始化");
+        return nullptr;
+    }
+    if (jimage == nullptr || env->GetArrayLength(jimage) <= 0) {
+        throw_illegal_state(env, "屏幕截图为空");
+        return nullptr;
+    }
+
+    std::lock_guard<std::mutex> lock(session->mutex);
+    session->cancel.store(false, std::memory_order_relaxed);
+
+    const jsize count = env->GetArrayLength(jroles);
+    if (count <= 0 || count != env->GetArrayLength(jcontents)) {
+        throw_illegal_state(env, "视觉对话消息格式无效");
+        return nullptr;
+    }
+
+    const char * marker = mtmd_default_marker();
+    if (marker == nullptr || marker[0] == '\0') {
+        throw_illegal_state(env, "libmtmd 未提供图像占位符");
+        return nullptr;
+    }
+
+    std::vector<std::string> role_storage;
+    std::vector<std::string> content_storage;
+    role_storage.reserve(static_cast<size_t>(count));
+    content_storage.reserve(static_cast<size_t>(count));
+    int last_user = -1;
+    for (jsize i = 0; i < count; ++i) {
+        auto jr = static_cast<jstring>(env->GetObjectArrayElement(jroles, i));
+        auto jc = static_cast<jstring>(env->GetObjectArrayElement(jcontents, i));
+        role_storage.push_back(jstring_to_utf8(env, jr));
+        content_storage.push_back(jstring_to_utf8(env, jc));
+        if (jr) env->DeleteLocalRef(jr);
+        if (jc) env->DeleteLocalRef(jc);
+        if (role_storage.back() == "user") last_user = static_cast<int>(i);
+    }
+    if (last_user < 0) {
+        throw_illegal_state(env, "视觉请求缺少 user 消息");
+        return nullptr;
+    }
+    content_storage[static_cast<size_t>(last_user)].append("\n").append(marker);
+
+    const char * chat_template = llama_model_chat_template(session->model, nullptr);
+    if (chat_template == nullptr) {
+        throw_illegal_state(env, "视觉模型没有可用的 Chat Template");
+        return nullptr;
+    }
+    std::vector<llama_chat_message> messages(static_cast<size_t>(count));
+    size_t total_chars = 0;
+    for (jsize i = 0; i < count; ++i) {
+        messages[static_cast<size_t>(i)].role = role_storage[static_cast<size_t>(i)].c_str();
+        messages[static_cast<size_t>(i)].content = content_storage[static_cast<size_t>(i)].c_str();
+        total_chars += role_storage[static_cast<size_t>(i)].size() +
+                       content_storage[static_cast<size_t>(i)].size();
+    }
+    std::vector<char> prompt_buffer(total_chars * 3 + 2048);
+    int32_t prompt_size = llama_chat_apply_template(
+            chat_template, messages.data(), messages.size(), true,
+            prompt_buffer.data(), static_cast<int32_t>(prompt_buffer.size()));
+    if (prompt_size < 0) {
+        throw_illegal_state(env, "无法应用视觉模型 Chat Template");
+        return nullptr;
+    }
+    if (static_cast<size_t>(prompt_size) >= prompt_buffer.size()) {
+        prompt_buffer.resize(static_cast<size_t>(prompt_size) + 1);
+        prompt_size = llama_chat_apply_template(
+                chat_template, messages.data(), messages.size(), true,
+                prompt_buffer.data(), static_cast<int32_t>(prompt_buffer.size()));
+        if (prompt_size < 0) {
+            throw_illegal_state(env, "视觉模型 Chat Template 输出过长");
+            return nullptr;
+        }
+    }
+    const std::string prompt(prompt_buffer.data(), static_cast<size_t>(prompt_size));
+
+    const jsize image_size = env->GetArrayLength(jimage);
+    std::vector<unsigned char> image_bytes(static_cast<size_t>(image_size));
+    env->GetByteArrayRegion(jimage, 0, image_size,
+                            reinterpret_cast<jbyte *>(image_bytes.data()));
+    if (env->ExceptionCheck()) return nullptr;
+
+    auto bitmap_result = mtmd_helper_bitmap_init_from_buf(
+            session->mtmd, image_bytes.data(), image_bytes.size(),
+            false, mtmd_helper_init_opt_default());
+    if (bitmap_result.bitmap == nullptr) {
+        throw_illegal_state(env, "libmtmd 无法解码屏幕截图（请使用 JPEG 或 PNG）");
+        return nullptr;
+    }
+
+    mtmd_input_text input_text{
+        prompt.data(), prompt.size(), false, true
+    };
+    const mtmd_bitmap * bitmaps[] = { bitmap_result.bitmap };
+    mtmd_input_chunks * chunks = mtmd_input_chunks_init();
+    if (chunks == nullptr) {
+        mtmd_bitmap_free(bitmap_result.bitmap);
+        throw_illegal_state(env, "无法分配视觉输入缓冲区");
+        return nullptr;
+    }
+    const int32_t tokenize_rc = mtmd_tokenize(
+            session->mtmd, chunks, &input_text, bitmaps, 1);
+    mtmd_bitmap_free(bitmap_result.bitmap);
+    if (bitmap_result.video_ctx != nullptr) mtmd_helper_video_free(bitmap_result.video_ctx);
+    if (tokenize_rc != 0) {
+        mtmd_input_chunks_free(chunks);
+        throw_illegal_state(env, "视觉输入分词失败（libmtmd tokenize error）");
+        return nullptr;
+    }
+
+    llama_memory_clear(llama_get_memory(session->ctx), true);
+    llama_pos n_past = 0;
+    const int32_t eval_rc = mtmd_helper_eval_chunks(
+            session->mtmd, session->ctx, chunks, 0, 0,
+            session->n_batch, true, &n_past);
+    const size_t prompt_tokens = mtmd_helper_get_n_tokens(chunks);
+    mtmd_input_chunks_free(chunks);
+    if (eval_rc != 0) {
+        llama_memory_clear(llama_get_memory(session->ctx), true);
+        throw_illegal_state(env, "视觉模型无法处理当前截图（图像编码或上下文长度错误）");
+        return nullptr;
+    }
+
+    const int available_tokens = static_cast<int>(llama_n_ctx(session->ctx)) - static_cast<int>(n_past);
+    if (available_tokens <= 0) {
+        llama_memory_clear(llama_get_memory(session->ctx), true);
+        throw_illegal_state(env, "截图视觉 Token 已占满上下文，请降低截图分辨率或上下文长度");
+        return nullptr;
+    }
+    const int remaining = std::min(std::max(1, static_cast<int>(max_tokens)), available_tokens);
+
+    llama_sampler_chain_params sampler_params = llama_sampler_chain_default_params();
+    sampler_params.no_perf = true;
+    llama_sampler * sampler = llama_sampler_chain_init(sampler_params);
+    if (repeat_penalty > 1.0001f) {
+        llama_sampler_chain_add(sampler, llama_sampler_init_penalties(64, repeat_penalty, 0.0f, 0.0f));
+    }
+    if (temperature <= 0.01f) {
+        llama_sampler_chain_add(sampler, llama_sampler_init_greedy());
+    } else {
+        llama_sampler_chain_add(sampler, llama_sampler_init_top_k(top_k > 0 ? top_k : 40));
+        llama_sampler_chain_add(sampler, llama_sampler_init_top_p(top_p > 0.f ? top_p : 0.9f, 1));
+        llama_sampler_chain_add(sampler, llama_sampler_init_temp(temperature));
+        llama_sampler_chain_add(sampler, llama_sampler_init_dist(static_cast<uint32_t>(seed)));
+    }
+
+    jclass callback_cls = nullptr;
+    jmethodID on_token = nullptr;
+    if (callback != nullptr) {
+        callback_cls = env->GetObjectClass(callback);
+        on_token = env->GetMethodID(callback_cls, "onToken", "(Ljava/lang/String;)V");
+        if (on_token == nullptr) env->ExceptionClear();
+    }
+
+    std::string full;
+    std::string pending;
+    auto emit_pending = [&](bool flush_all) -> bool {
+        if (pending.empty()) return true;
+        const size_t complete = flush_all ? pending.size() : utf8_complete_prefix(pending);
+        if (complete == 0) return true;
+        std::string piece = pending.substr(0, complete);
+        pending.erase(0, complete);
+        full += piece;
+        if (on_token != nullptr) {
+            jstring jp = utf8_to_jstring(env, piece);
+            env->CallVoidMethod(callback, on_token, jp);
+            env->DeleteLocalRef(jp);
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+                return false;
+            }
+        }
+        return true;
+    };
+
+    int generated = 0;
+    for (int i = 0; i < remaining; ++i) {
+        if (session->cancel.load(std::memory_order_relaxed)) break;
+        const llama_token token = llama_sampler_sample(sampler, session->ctx, -1);
+        if (llama_vocab_is_eog(session->vocab, token)) break;
+        llama_sampler_accept(sampler, token);
+        ++generated;
+
+        char piece[128];
+        int piece_size = llama_token_to_piece(session->vocab, token, piece, sizeof(piece), 0, false);
+        if (piece_size < 0) {
+            piece_size = -piece_size;
+            std::vector<char> large(static_cast<size_t>(piece_size));
+            const int actual = llama_token_to_piece(session->vocab, token, large.data(), piece_size, 0, false);
+            if (actual > 0) pending.append(large.data(), static_cast<size_t>(actual));
+        } else if (piece_size > 0) {
+            pending.append(piece, static_cast<size_t>(piece_size));
+        }
+        if (!emit_pending(false)) break;
+        if (i + 1 >= remaining) break;
+
+        llama_batch next = llama_batch_get_one(const_cast<llama_token *>(&token), 1);
+        if (llama_decode(session->ctx, next) != 0) {
+            LOGE("llama_decode failed during vision generation");
+            break;
+        }
+    }
+    emit_pending(true);
+
+    if (sampler != nullptr) llama_sampler_free(sampler);
+    if (callback_cls != nullptr) env->DeleteLocalRef(callback_cls);
+    llama_memory_clear(llama_get_memory(session->ctx), true);
+    session->cancel.store(false, std::memory_order_relaxed);
+
+    LOGI("VISION_INFER image_bytes=%d prompt_tokens=%zu generated_tokens=%d n_past=%d gpu_layers=vision-configured",
+         image_size, prompt_tokens, generated, static_cast<int>(n_past));
     return utf8_to_jstring(env, full);
 }
 

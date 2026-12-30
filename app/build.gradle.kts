@@ -7,6 +7,8 @@ plugins {
     id("org.jetbrains.kotlin.plugin.serialization")
 }
 
+val jericaGpuBackend = providers.gradleProperty("jericaGpuBackend").orElse("CPU").get().uppercase()
+
 android {
     namespace = "com.jerica.agent"
     compileSdk = 36
@@ -21,7 +23,7 @@ android {
         ndk {
             // arm64-v8a covers modern phones; x86_64 is kept so the app can be
             // exercised on the Android emulator during development.
-            abiFilters += listOf("arm64-v8a", "x86_64")
+            abiFilters += if (jericaGpuBackend == "OPENCL") listOf("arm64-v8a") else listOf("arm64-v8a", "x86_64")
         }
 
         externalNativeBuild {
@@ -29,6 +31,7 @@ android {
                 arguments += listOf(
                     "-DCMAKE_BUILD_TYPE=Release",
                     "-DANDROID_STL=c++_static",
+                    "-DJERICA_GPU_BACKEND=$jericaGpuBackend",
                 )
                 cppFlags += listOf("-O3")
             }

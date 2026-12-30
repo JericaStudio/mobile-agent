@@ -258,6 +258,23 @@ class AgentController(
         // why the first step can take a few seconds.
         updateLive { it.copy(phase = AgentPhase.THINKING, headline = "正在加载主模型（首次加载需要几秒）…", streaming = "") }
         models.primary.ensureLoaded()
+        val initialSettings = settingsStore.settings.value
+        val visualMode = initialSettings.visualModeEnabled
+        if (visualMode) {
+            val visionPath = initialSettings.visionModelPath
+                ?: throw ModelException("视觉模式已开启，但尚未导入 Qwen3-VL-2B 视觉模型")
+            val mmprojPath = initialSettings.visionMmprojPath
+                ?: throw ModelException("视觉模式已开启，但尚未导入配套 mmproj 文件")
+            updateLive { it.copy(phase = AgentPhase.OBSERVING, headline = "正在加载视觉模型和 mmproj…") }
+            models.vision.load(
+                modelPath = visionPath,
+                mmprojPath = mmprojPath,
+                nCtx = 4096,
+                nThreads = if (initialSettings.threads > 0) initialSettings.threads else 4,
+                nBatch = 512,
+                useGpu = initialSettings.gpuAcceleration,
+            )
+        }
 
         val dm = service.resources.displayMetrics
         val installed = withContext(Dispatchers.Default) { apps.promptLabels(32) }
@@ -308,8 +325,8 @@ class AgentController(
                     secondaryActivity = null,
                 )
             }
-            val snapshot = service.captureScreen()
             val settings = settingsStore.settings.value
+            val snapshot = captureObservation(service, visualMode, goal)
             var secondaryUsable = settings.secondaryEnabled &&
                 !settings.secondaryModelPath.isNullOrBlank() && !secondaryBlocked
 
@@ -403,7 +420,12 @@ class AgentController(
                 feedback = pendingFeedback,
                 secondaryNote = listOfNotNull(obsSecondaryNote, distillNote?.let { "副模型已筛选界面：$it" })
                     .joinToString("；").takeIf { it.isNotBlank() },
-                extraNote = obsSystemNote,
+                extraNote = listOfNotNull(
+                    obsSystemNote,
+                    if (snapshot.visualMode) {
+                        "截图识别摘要：${snapshot.visualSummary}。当前屏幕内容来自截图视觉识别，元素坐标为截图像素坐标。"
+                    } else null,
+                ).joinToString("；").takeIf { it.isNotBlank() },
                 totalElements = snapshot.elements.size,
                 truncated = snapshot.truncated || elementsForPrompt.size < snapshot.elements.size,
                 goal = goal,
@@ -862,7 +884,7 @@ class AgentController(
             // --- 10. Let the UI settle, then track stuck states ----------------
             updateLive { it.copy(phase = AgentPhase.OBSERVING, headline = "正在确认操作后的界面…") }
             val settleDelayMs = observationDelayFor(action.type, settings.stepDelayMs)
-            val after = awaitScreenStable(service, settleDelayMs)
+            val after = awaitScreenStable(service, settleDelayMs, snapshot)
             val changed = after.signature() != snapshot.signature()
             Log.d(
                 TAG,
@@ -1101,7 +1123,11 @@ class AgentController(
                 val el = target ?: return ActionResult(false, "输入框不存在")
                 val text = args.rawString("text").orEmpty()
                 val submit = args.boolOrNull("submit") ?: false
-                service.typeInto(el, snapshot.nodesById[el.id], text, submit)
+                if (snapshot.visualMode) {
+                    service.typeAtCoordinates(el.cx, el.cy, text, submit)
+                } else {
+                    service.typeInto(el, snapshot.nodesById[el.id], text, submit)
+                }
             }
 
             ActionType.SWIPE -> {
@@ -1185,6 +1211,50 @@ class AgentController(
         ActionResult(false, "没有应用可以打开该链接：${t.message ?: "未知错误"}")
     }
 
+    private suspend fun captureObservation(
+        service: AgentAccessibilityService,
+        visualMode: Boolean,
+        goal: String,
+    ): ScreenSnapshot {
+        if (!visualMode) return service.captureScreen()
+        updateLive { it.copy(headline = "正在截图并识别屏幕…") }
+        val metadata = service.currentScreenMetadata()
+        val jpeg = service.captureScreenshotJpeg()
+        val visionMessages = listOf(
+            ChatMessage(
+                "system",
+                """
+                你是手机屏幕视觉识别器。只根据输入截图识别当前可见内容，不要执行操作，也不要猜测屏幕外的信息。
+                屏幕像素尺寸：${metadata.width} x ${metadata.height}。
+                只输出一个 JSON 对象，不要 Markdown、代码围栏或解释文字。
+                格式：
+                {"screen_summary":"简短描述","has_scrollable":false,"visible_texts":["可见文字"],"elements":[{"id":0,"role":"按钮","text":"按钮文字","desc":"","center_x":120,"center_y":240,"clickable":true,"editable":false,"scrollable":false,"long_clickable":false,"enabled":true}]}
+                center_x 和 center_y 必须是截图中的像素坐标，且位于屏幕范围内。元素按从上到下、从左到右排列。只列出真实可见且有操作价值的控件与文字；无法确认可点击时 clickable=false。不要虚构控件 ID，id 从 0 连续递增。
+                """.trimIndent(),
+            ),
+            ChatMessage("user", "当前任务：$goal。请识别此刻屏幕上的可见文字、按钮、输入框和滚动区域，并给出像素中心坐标。"),
+        )
+        val rawVision = models.vision.generate(
+            messages = visionMessages,
+            imageJpeg = jpeg,
+            config = GenerationConfig(maxTokens = 384, temperature = 0.1f, topP = 0.9f),
+        )
+        val visual = try {
+            VisionObservationParser.parse(rawVision, metadata.width, metadata.height)
+        } catch (t: Throwable) {
+            throw ModelException("视觉模型输出无法解析：${t.message ?: "JSON 格式错误"}")
+        }
+        return metadata.copy(
+            elements = visual.elements,
+            visibleTexts = visual.visibleTexts,
+            hasScrollable = visual.hasScrollable,
+            truncated = visual.elements.size >= 80,
+            visualMode = true,
+            visualSummary = visual.summary,
+            visualFrameHash = jpeg.contentHashCode(),
+        )
+    }
+
     /** Uses shorter initial settling delays for quick gestures; stability polling remains enabled. */
     private fun observationDelayFor(action: ActionType, configuredDelayMs: Int): Int = when (action) {
         ActionType.TAP,
@@ -1205,8 +1275,34 @@ class AgentController(
      * captures are identical (or [STABLE_MAX_WAIT_MS] elapses). Returns the
      * last snapshot so the caller can compare signatures.
      */
-    private suspend fun awaitScreenStable(service: AgentAccessibilityService, minWaitMs: Int): ScreenSnapshot {
+    private suspend fun awaitScreenStable(
+        service: AgentAccessibilityService,
+        minWaitMs: Int,
+        previous: ScreenSnapshot,
+    ): ScreenSnapshot {
         delay(minWaitMs.coerceIn(250, 2500).toLong())
+        if (previous.visualMode) {
+            var last = previous
+            var previousHash = previous.visualFrameHash
+            val start = SystemClock.elapsedRealtime()
+            while (SystemClock.elapsedRealtime() - start < STABLE_MAX_WAIT_MS) {
+                delay(280L)
+                val frame = service.captureScreenshotJpeg()
+                val nextHash = frame.contentHashCode()
+                val metadata = service.currentScreenMetadata()
+                val next = previous.copy(
+                    packageName = metadata.packageName,
+                    appLabel = metadata.appLabel,
+                    isSelf = metadata.isSelf,
+                    visualFrameHash = nextHash,
+                )
+                if (nextHash == previousHash && next.packageName == last.packageName) return next
+                previousHash = nextHash
+                last = next
+            }
+            return last
+        }
+
         var prev = service.captureScreen()
         val start = SystemClock.elapsedRealtime()
         while (SystemClock.elapsedRealtime() - start < STABLE_MAX_WAIT_MS) {
