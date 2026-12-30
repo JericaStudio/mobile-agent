@@ -596,6 +596,28 @@ class AgentController(
                 )
                 pendingFeedback = "系统拦截：你刚才已经执行过完全相同的动作「${action.summary}」，界面没有发生任何变化，再执行一次也没有用。" +
                     "不要重复它。请根据【当前界面】换一个不同的动作或不同的参数。"
+                if (secondaryUsable && !reflectUsed) {
+                    reflectUsed = true
+                    updateLive { it.copy(phase = AgentPhase.REFLECTING, headline = "检测到重复动作，副模型正在诊断…") }
+                    val advice = withContext(Dispatchers.Default) {
+                        secondary.reflect(
+                            goal,
+                            recentSteps + "第 $step 步：重复动作「${action.summary}」已被系统拦截",
+                            snapshot.appLabel,
+                            snapshot.elements,
+                            isSelf = snapshot.isSelf,
+                        )
+                    }
+                    val err = secondary.consumeError()
+                    if (err != null) {
+                        secondaryBlocked = true
+                        secondaryUsable = false
+                        notice("副模型暂时不可用", "$err。本次任务将只使用主模型继续。", ok = false)
+                    }
+                    if (!advice.isNullOrBlank()) {
+                        pendingFeedback += " 副模型诊断建议：$advice"
+                    }
+                }
                 systemNote = "上一条动作「${action.summary}」被系统拦截了。必须换一种做法：换一个应用名称、换一个元素编号，或改用其他动作。"
                 continue
             }
