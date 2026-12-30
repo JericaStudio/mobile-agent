@@ -213,7 +213,6 @@ internal fun shouldVerifyFinish(
     if (summaryText.isBlank()) return true
 
     val evidence = sequence {
-        yield(appLabel)
         yieldAll(visibleTexts)
         for (element in elements) {
             yield(element.text)
