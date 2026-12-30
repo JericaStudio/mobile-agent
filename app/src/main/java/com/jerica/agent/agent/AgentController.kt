@@ -572,11 +572,14 @@ class AgentController(
                 else -> null
             }
             val target: PromptElement? = targetId?.let { id -> snapshot.elements.firstOrNull { it.id == id } }
+            val targetRole = target?.role ?: "none"
+            val targetCenter = target?.let { "${it.cx},${it.cy}" } ?: "none"
+            val targetClickable = target?.clickable ?: false
+            val targetEnabled = target?.enabled ?: false
             Log.d(
                 TAG,
-                "action_target step=$step targetId=${target?.id ?: -1} role=${target?.role ?: "none"} " +
-                    "center=${target?.let { "${it.cx},${it.cy}" } ?: "none"} " +
-                    "clickable=${target?.clickable ?: false} enabled=${target?.enabled ?: false}",
+                "action_target step=$step targetId=${target?.id ?: -1} role=$targetRole " +
+                    "center=$targetCenter clickable=$targetClickable enabled=$targetEnabled",
             )
 
             if (snapshot.isSelf && action.type in SELF_BLOCKED_ACTIONS) {
