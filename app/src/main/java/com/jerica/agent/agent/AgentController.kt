@@ -313,7 +313,7 @@ class AgentController(
             systemNote = null
 
             // --- 2. Secondary model distills crowded screens ----------------
-            if (secondaryUsable && snapshot.elements.size > DISTILL_THRESHOLD) {
+            if (secondaryUsable && snapshot.elements.size > elementLimitFor(settings.primaryContext)) {
                 updateLive { it.copy(phase = AgentPhase.DISTILLING, headline = "副模型正在筛选界面元素…") }
                 val distilled = withContext(Dispatchers.Default) {
                     secondary.distill(goal, snapshot.appLabel, snapshot.elements)
@@ -689,7 +689,8 @@ class AgentController(
 
             // --- 10. Let the UI settle, then track stuck states ----------------
             updateLive { it.copy(phase = AgentPhase.OBSERVING, headline = "正在确认操作后的界面…") }
-            val after = awaitScreenStable(service, settings.stepDelayMs)
+            val settleDelayMs = observationDelayFor(action.type, settings.stepDelayMs)
+            val after = awaitScreenStable(service, settleDelayMs)
             val changed = after.signature() != snapshot.signature()
             if (changed) {
                 unchangedStreak = 0
@@ -777,6 +778,13 @@ class AgentController(
                     _live.update { if (it.phase == AgentPhase.THINKING) it.copy(streaming = preview) else it }
                 }
             },
+        )
+        val decodeMs = (result.durationMs - result.firstTokenMs).coerceAtLeast(0L)
+        Log.d(
+            TAG,
+            "primary generation promptTokens=${result.promptTokens} generatedTokens=${result.generatedTokens} " +
+                "prefillMs=${result.firstTokenMs} decodeMs=$decodeMs totalMs=${result.durationMs} " +
+                "tokensPerSecond=${"%.2f".format(java.util.Locale.US, result.tokensPerSecond)}",
         )
         _live.update {
             it.copy(streaming = "", tokensPerSecond = result.tokensPerSecond.takeIf { v -> v > 0.0 } ?: it.tokensPerSecond)
@@ -988,6 +996,21 @@ class AgentController(
      * captures are identical (or [STABLE_MAX_WAIT_MS] elapses). Returns the
      * last snapshot so the caller can compare signatures.
      */
+    /** Uses shorter initial settling delays for quick gestures; stability polling remains enabled. */
+    private fun observationDelayFor(action: ActionType, configuredDelayMs: Int): Int = when (action) {
+        ActionType.TAP,
+        ActionType.LONG_PRESS,
+        ActionType.TYPE,
+        ActionType.TAP_XY,
+        ActionType.BACK,
+        ActionType.HOME,
+        ActionType.RECENTS,
+        ActionType.NOTIFICATIONS -> configuredDelayMs.coerceAtMost(450)
+
+        ActionType.SWIPE -> configuredDelayMs.coerceAtMost(600)
+        else -> configuredDelayMs
+    }
+
     private suspend fun awaitScreenStable(service: AgentAccessibilityService, minWaitMs: Int): ScreenSnapshot {
         delay(minWaitMs.coerceIn(250, 2500).toLong())
         var prev = service.captureScreen()
@@ -1091,7 +1114,6 @@ class AgentController(
 
     private companion object {
         const val TAG = "JericaAgent"
-        const val DISTILL_THRESHOLD = 20
         const val MAX_FINISH_REJECTIONS = 2
         const val STABLE_MAX_WAIT_MS = 2600L
 
