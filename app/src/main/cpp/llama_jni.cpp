@@ -238,8 +238,14 @@ Java_com_jerica_agent_model_LlamaNative_nativeGpuAvailable(JNIEnv *, jobject) {
     const size_t count = ggml_backend_dev_count();
     for (size_t i = 0; i < count; ++i) {
         ggml_backend_dev_t dev = ggml_backend_dev_get(i);
-        if (dev != nullptr && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
-            LOGI("GPU backend device available: %s", ggml_backend_dev_name(dev));
+        if (dev == nullptr) continue;
+        const auto type = ggml_backend_dev_type(dev);
+        // Adreno is an integrated SoC GPU; backends may classify it as IGPU.
+        if (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            LOGI("GPU backend device available: %s type=%d description=%s",
+                 ggml_backend_dev_name(dev),
+                 static_cast<int>(type),
+                 ggml_backend_dev_description(dev));
             return JNI_TRUE;
         }
     }
