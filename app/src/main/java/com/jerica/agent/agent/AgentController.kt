@@ -279,6 +279,7 @@ class AgentController(
 
         var step = 0
         var parseFailures = 0
+        var invalidTargetStreak = 0
         var finishRejections = 0
         var unchangedStreak = 0
         var reflectUsed = false
@@ -602,17 +603,48 @@ class AgentController(
             }
 
             if (targetId != null && target == null) {
+                invalidTargetStreak++
                 val available = if (snapshot.elements.isEmpty()) {
                     "当前界面没有任何可操作元素"
                 } else {
                     "当前可用编号为 ${snapshot.elements.first().id}–${snapshot.elements.last().id}（共 ${snapshot.elements.size} 个）"
                 }
-                val fb = "元素编号 [$targetId] 不存在，$available。请只使用【当前界面】中列出的编号。"
+                val fb = "元素编号 [$targetId] 不存在，$available。当前屏幕没有可验证的点击目标，禁止猜测编号或改用坐标盲点；请先 wait 重新观察，若仍无界面信息则 ask_user 请求用户接管，或 finish 说明无法读取页面。"
+                Log.w(TAG, "invalid_target step=$step id=$targetId streak=$invalidTargetStreak elements=${snapshot.elements.size}")
                 conversation.add(ChatMessage("assistant", raw.trim().take(1200)))
                 timeline.add(
                     TimelineItem(
                         kind = TimelineKind.STEP,
                         title = "步骤 $step · ${action.summary}",
+                        body = action.thought.ifBlank { "（主模型没有写下想法）" },
+                        meta = "未执行：$fb",
+                        ok = false,
+                        step = step,
+                        action = action.type.wire,
+                    ),
+                )
+                if (invalidTargetStreak >= MAX_INVALID_TARGET_STREAK) {
+                    finishWithError(
+                        "页面读取失败",
+                        "连续 $invalidTargetStreak 次收到不存在的界面元素编号，已停止操作，避免盲目点击。当前应用：${snapshot.appLabel}（${snapshot.packageName}）。请检查该应用的无障碍页面读取情况。",
+                        step,
+                    )
+                    return
+                }
+                pendingFeedback = fb
+                continue
+            } else if (targetId != null) {
+                invalidTargetStreak = 0
+            }
+
+            if (action.type == ActionType.TAP_XY && snapshot.elements.isEmpty() && snapshot.visibleTexts.isEmpty()) {
+                val fb = "当前屏幕没有可读取的元素或文字，坐标点击缺少视觉依据，系统已拦截。请 wait 后重新观察；如果仍无法读取，请 ask_user 请求用户接管或 finish 说明无法读取页面。"
+                Log.w(TAG, "blind_coordinate_tap_blocked step=$step package=${snapshot.packageName}")
+                conversation.add(ChatMessage("assistant", raw.trim().take(1200)))
+                timeline.add(
+                    TimelineItem(
+                        kind = TimelineKind.STEP,
+                        title = "步骤 $step · 坐标点击",
                         body = action.thought.ifBlank { "（主模型没有写下想法）" },
                         meta = "未执行：$fb",
                         ok = false,
@@ -1160,6 +1192,7 @@ class AgentController(
     private companion object {
         const val TAG = "JericaAgent"
         const val MAX_FINISH_REJECTIONS = 2
+        const val MAX_INVALID_TARGET_STREAK = 2
         const val STABLE_MAX_WAIT_MS = 2600L
 
         val SELF_BLOCKED_ACTIONS = setOf(
