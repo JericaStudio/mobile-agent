@@ -7,7 +7,15 @@ plugins {
     id("org.jetbrains.kotlin.plugin.serialization")
 }
 
-val jericaGpuBackend = providers.gradleProperty("jericaGpuBackend").orElse("CPU").get().uppercase()
+// Use OpenCL automatically only after the Android ICD loader has been prepared.
+val openClLoaderFile = file("src/main/jniLibs/arm64-v8a/libOpenCL.so")
+val defaultGpuBackend = if (openClLoaderFile.isFile) "OPENCL" else "CPU"
+val jericaGpuBackend = providers.gradleProperty("jericaGpuBackend").orElse(defaultGpuBackend).get().uppercase()
+if (jericaGpuBackend == "OPENCL" && !openClLoaderFile.isFile) {
+    throw GradleException(
+        "OPENCL backend requested, but libOpenCL.so is missing. Run scripts/prepare-opencl-android.ps1 first."
+    )
+}
 
 android {
     namespace = "com.jerica.agent"
