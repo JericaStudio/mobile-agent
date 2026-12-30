@@ -157,7 +157,7 @@ object AgentPrompts {
 
         val summary = buildString {
             append("【较早步骤摘要】以下内容仅用于了解此前进度，当前界面以最新观察为准。\n")
-            summaryLines.forEach { append(it).append('\\n') }
+            summaryLines.forEach { append(it).append('\n') }
         }.trimEnd().let {
             if (it.length > maxSummaryChars) it.take(maxSummaryChars).trimEnd() + "…"
             else it
