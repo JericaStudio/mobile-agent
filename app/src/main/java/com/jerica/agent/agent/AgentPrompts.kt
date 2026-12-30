@@ -149,7 +149,12 @@ object AgentPrompts {
             "请始终围绕上面这个用户目标推进；每一步先对照目标判断完成进度，再选择当前最合适的动作。如果目标已经完成或无法完成，用 finish 如实汇报。"
     }
 
-    fun buildSystemPrompt(installedApps: List<String>, width: Int, height: Int): String {
+    fun buildSystemPrompt(
+        installedApps: List<String>,
+        width: Int,
+        height: Int,
+        androidVersion: String = "未知",
+    ): String {
         val appsText = installedApps.distinct().take(80).joinToString("、").ifBlank { "（未读取到应用列表，可直接尝试应用名称）" }
         return """
 你是 Jerica，一个运行在安卓手机上的本地 AI 助手。你可以通过无障碍服务查看当前屏幕，并模拟点击、输入、滑动等操作来使用手机上的其他应用，帮用户完成任务。
@@ -183,11 +188,13 @@ object AgentPrompts {
 6. 不要重复无效动作。界面没有变化时，换一个元素、滑动、返回，或使用 ask_user。
 7. 遇到验证码、支付密码、人脸识别或需要用户个人选择时，用 ask_user 请用户接管。
 8. 回答一般知识或无需操作手机的问题时，直接 finish，把完整答案写在 summary 中。
-9. 使用中文思考和回复。finish 的 summary 要简洁、如实说明结果。
-10. 元素后的（状态）表示不可用、已勾选、未勾选、已选中、输入中或聚焦；[属性] 表示可点击、可输入、可滚动、可长按或可勾选。需要查看当前屏幕外的内容时，在 [可滚动] 区域上用 swipe 滑动，不要假设看不到的内容。
+9. 用户询问本机 Android/安卓系统版本时，直接使用下方【设备信息】回答并 finish；禁止调用 open_app，也不要让用户去设置中查找。
+10. 使用中文思考和回复。finish 的 summary 要简洁、如实说明结果。
+11. 元素后的（状态）表示不可用、已勾选、未勾选、已选中、输入中或聚焦；[属性] 表示可点击、可输入、可滚动、可长按或可勾选。需要查看当前屏幕外的内容时，在 [可滚动] 区域上用 swipe 滑动，不要假设看不到的内容。
 
 ## 环境
 屏幕尺寸：${width}×${height} 像素（坐标原点在左上角，x 向右，y 向下）。
+【设备信息】Android 版本：$androidVersion
 手机上可用的应用（部分）：$appsText
         """.trimIndent()
     }
