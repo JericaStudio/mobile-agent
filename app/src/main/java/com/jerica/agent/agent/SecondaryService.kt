@@ -201,7 +201,6 @@ class SecondaryService(
  */
 internal fun shouldVerifyFinish(
     summary: String,
-    appLabel: String,
     elements: List<PromptElement>,
     visibleTexts: List<String>,
     previousRejections: Int,
