@@ -77,10 +77,11 @@ object VisionObservationParser {
             ?.take(24)
             .orEmpty()
         val textFallback = elements.map { it.text }.filter { it.isNotBlank() }
+        val visibleTexts = if (visible.isNotEmpty()) visible else textFallback
         return VisionScreenObservation(
             summary = root.string("screen_summary", "summary")?.take(500).orEmpty(),
             elements = elements,
-            visibleTexts = (visible + textFallback).distinct().take(24),
+            visibleTexts = visibleTexts.distinct().take(24),
             hasScrollable = root.bool("has_scrollable", "hasScrollable") ?: elements.any { it.scrollable },
         )
     }
