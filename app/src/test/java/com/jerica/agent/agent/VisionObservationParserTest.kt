@@ -55,4 +55,31 @@ class VisionObservationParserTest {
         assertTrue(parsed.elements[0].id != parsed.elements[1].id)
         assertFalse(parsed.elements.any { it.text == "越界" })
     }
+    @Test
+    fun recoversCompleteElementsWhenVisionOutputIsCutOffMidString() {
+        val parsed = VisionObservationParser.parse(
+            """{"screen_summary":"设置页面","visible_texts":["Wi-Fi"],"elements":[{"id":0,"role":"按钮","text":"Wi-Fi","cx":180,"cy":260,"clickable":true},{"id":1,"role":"按""",
+            width = 1080,
+            height = 2400,
+        )
+
+        assertEquals(1, parsed.elements.size)
+        assertEquals("Wi-Fi", parsed.elements.single().text)
+        assertTrue(parsed.visibleTexts.contains("Wi-Fi"))
+    }
+
+    @Test
+    fun acceptsCompactCoordinateAliasesAndDerivesVisibleText() {
+        val parsed = VisionObservationParser.parse(
+            """{"elements":[{"id":0,"role":"输入框","text":"搜索","x":300,"y":420}]}""",
+            width = 1080,
+            height = 2400,
+        )
+
+        assertEquals(300, parsed.elements.single().cx)
+        assertEquals(420, parsed.elements.single().cy)
+        assertTrue(parsed.elements.single().editable)
+        assertEquals(listOf("搜索"), parsed.visibleTexts)
+    }
+
 }
