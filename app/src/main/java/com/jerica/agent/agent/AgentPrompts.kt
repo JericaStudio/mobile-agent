@@ -329,7 +329,7 @@ object AgentPrompts {
     ): List<ChatMessage> {
         val (lines, omitted) = compactElementsForSecondary(elements, maxElements = 36, maxChars = budgetChars.coerceAtMost(2400))
         val selfRule = if (isSelf) {
-            "\n当前屏幕是 Jerica 助手自己的界面，屏幕上没有可操作元素，主助手还没打开目标应用。建议必须是：用 open_app 动作打开目标应用，name 写应用名称（不要写包名，也不要打开 Jerica 自己）。"
+            "\n当前屏幕是 Jerica 助手自己的界面，屏幕上没有可操作元素。先判断用户目标是否明确要求打开或操作其他应用：只有确实需要时才建议 open_app，并提供应用名称；如果是信息问答、解释或无需操作手机的请求，应建议 finish，不能为了产生动作而虚构目标应用。"
         } else {
             ""
         }
