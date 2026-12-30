@@ -296,7 +296,7 @@ object AgentPrompts {
             sb.append('\n')
             val shown = if (maxElements != null) elements.take(maxElements) else elements
             if (shown.isEmpty()) {
-                sb.append("界面元素：未发现可操作或可读元素。禁止 tap、long_press、type 和 tap_xy，不得猜测元素编号或坐标；只有明确显示可滚动区域时才可 swipe。可以先 wait 重新观察；仍无信息时应 ask_user 请求用户接管，或 finish 如实说明无法读取页面。\\n")
+                sb.append("界面元素：未发现可操作或可读元素。禁止 tap、long_press、type 和 tap_xy，不得猜测元素编号或坐标；只有明确显示可滚动区域时才可 swipe。可以先 wait 重新观察；仍无信息时应 ask_user 请求用户接管，或 finish 如实说明无法读取页面。\n")
             } else {
                 sb.append("界面元素（格式：[编号] 类型 \"文字\" desc=\"描述\"（状态）[属性] @中心坐标）：\n")
                 shown.forEach { sb.append(formatElement(it)).append('\n') }
