@@ -419,29 +419,41 @@ Java_com_jerica_agent_model_LlamaNative_nativeGenerate(
 
     // Reuse the KV cache for the longest common prefix with the previous prompt.
     const auto cache_match_start = std::chrono::steady_clock::now();
+    const size_t cache_previous_tokens = session->cached_prompt.size();
     size_t common = 0;
-    const size_t shared_limit = std::min(tokens.size(), session->cached_prompt.size());
+    const size_t shared_limit = std::min(tokens.size(), cache_previous_tokens);
     while (common < shared_limit && tokens[common] == session->cached_prompt[common]) {
         ++common;
     }
     const auto cache_match_end = std::chrono::steady_clock::now();
+    const size_t cache_lcp_tokens = common;
+    const bool cache_prefix_mismatch = common < shared_limit;
+    const long long cache_divergence_index = cache_prefix_mismatch ? static_cast<long long>(common) : -1LL;
+    const char * cache_reason = cache_previous_tokens == 0 ? "cold"
+            : cache_prefix_mismatch ? "prefix_mismatch"
+            : tokens.size() <= cache_previous_tokens ? "prompt_is_cached_prefix"
+            : "prefix_extended";
     if (common >= tokens.size()) {
         // We still need logits for the last prompt token.
         common = tokens.size() - 1;
     }
     const auto cache_trim_start = std::chrono::steady_clock::now();
+    bool cache_trim_failed = false;
     if (common > 0) {
         if (!llama_memory_seq_rm(mem, 0, static_cast<llama_pos>(common), -1)) {
             LOGE("seq_rm failed, clearing KV cache");
             common = 0;
+            cache_trim_failed = true;
         }
     }
     if (common == 0) {
         llama_memory_clear(mem, true);
     }
     const auto cache_trim_end = std::chrono::steady_clock::now();
+    if (cache_trim_failed) cache_reason = "seq_rm_failed";
     const size_t cache_hit_tokens = common;
     const size_t cache_miss_tokens = tokens.size() - common;
+    const size_t cache_rewind_tokens = cache_previous_tokens > common ? cache_previous_tokens - common : 0;
     session->cached_prompt.clear();
 
     const auto prefill_start = std::chrono::steady_clock::now();
@@ -586,9 +598,10 @@ Java_com_jerica_agent_model_LlamaNative_nativeGenerate(
     };
     const double prefill_seconds = std::max(0.001, ms(prefill_start, prefill_end) / 1000.0);
     const double decode_seconds = std::max(0.001, ms(decode_start, decode_end) / 1000.0);
-    LOGI("INFER prompt_chars=%zu prompt_tokens=%zu tokenize_ms=%lld cache_hit=%zu cache_miss=%zu cache_match_ms=%lld cache_trim_ms=%lld batch_alloc_ms=%lld prefill_ms=%lld prefill_tps=%.2f generated_tokens=%d cache_extend=%zu decode_ms=%lld decode_tps=%.2f threads=%d batch=%d total_ms=%lld",
+    LOGI("INFER prompt_chars=%zu prompt_tokens=%zu tokenize_ms=%lld cache_hit=%zu cache_miss=%zu cache_prev_tokens=%zu cache_lcp_tokens=%zu cache_diverge_at=%lld cache_rewind_tokens=%zu cache_reason=%s cache_match_ms=%lld cache_trim_ms=%lld batch_alloc_ms=%lld prefill_ms=%lld prefill_tps=%.2f generated_tokens=%d cache_extend=%zu decode_ms=%lld decode_tps=%.2f threads=%d batch=%d total_ms=%lld",
          prompt.size(), tokens.size(), static_cast<long long>(ms(tokenize_start, tokenize_end)),
-         cache_hit_tokens, cache_miss_tokens,
+         cache_hit_tokens, cache_miss_tokens, cache_previous_tokens, cache_lcp_tokens,
+         cache_divergence_index, cache_rewind_tokens, cache_reason,
          static_cast<long long>(ms(cache_match_start, cache_match_end)),
          static_cast<long long>(ms(cache_trim_start, cache_trim_end)),
          static_cast<long long>(ms(batch_alloc_start, batch_alloc_end)),
