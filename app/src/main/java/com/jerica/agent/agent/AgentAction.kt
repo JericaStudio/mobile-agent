@@ -28,6 +28,7 @@ data class AgentAction(
     val args: JsonObject,
     val summary: String,
     val canonicalJson: String,
+    val visionHint: String? = null,
 ) {
     /** Identity of the action without its reasoning text, used to detect repeats. */
     val actionKey: String get() = type.wire + "|" + args.toString()
@@ -49,6 +50,7 @@ object ActionParser {
     private val META_KEYS = setOf(
         "thought", "thinking", "reason", "reasoning", "rationale", "analysis", "cot",
         "chain_of_thought", "想法", "思考", "分析",
+        "vision_hint", "visionHint", "observe_hint", "visual_target", "识别目标", "视觉提示",
         "action", "tool", "action_type", "actionType", "tool_name", "name", "function", "tool_call",
         "args", "arguments", "parameters", "params",
     )
@@ -170,7 +172,10 @@ object ActionParser {
             return ActionParseResult.Failure("不支持的动作「${rawName.trim().take(30)}」", raw.take(180))
         }
 
-        return when (type) {
+        val visionHint = root.rawString("vision_hint", "visionHint", "observe_hint", "visual_target", "识别目标", "视觉提示")
+            ?.trim()?.take(180)?.takeIf { it.isNotBlank() }
+
+        val result = when (type) {
             ActionType.TAP -> {
                 val id = args.intOrNull("id", "element_id", "elementId", "element", "index", "target", "target_id", "node_id", "编号")
                     ?: return ActionParseResult.Failure("tap 缺少元素编号 id")
@@ -275,6 +280,11 @@ object ActionParser {
 
             ActionType.BACK, ActionType.HOME, ActionType.RECENTS, ActionType.NOTIFICATIONS ->
                 success(type, thought, buildJsonObject { })
+        }
+        return if (result is ActionParseResult.Success) {
+            result.copy(action = result.action.copy(visionHint = visionHint))
+        } else {
+            result
         }
     }
 
