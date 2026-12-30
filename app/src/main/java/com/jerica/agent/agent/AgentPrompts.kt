@@ -256,7 +256,7 @@ object AgentPrompts {
             "(?i)(安卓|android).{0,12}(版本|version)|(版本|version).{0,12}(安卓|android)",
         ).containsMatchIn(goal.orEmpty())
         if (asksAndroidVersion) {
-            sb.append("\\n【任务约束】这是设备信息问答，不是手机操作任务。直接使用系统提示中的【设备信息】回答，并输出 finish；禁止输出 open_app、tap、swipe 等操作动作。")
+            sb.append("\n【任务约束】这是设备信息问答，不是手机操作任务。直接使用系统提示中的【设备信息】回答，并输出 finish；禁止输出 open_app、tap、swipe 等操作动作。")
         }
         if (!extraNote.isNullOrBlank()) {
             sb.append("【系统提示】").append(extraNote.oneLine(300)).append("\n")
