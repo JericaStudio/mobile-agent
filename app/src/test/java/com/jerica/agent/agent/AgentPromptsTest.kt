@@ -154,6 +154,24 @@ class AgentPromptsTest {
     }
 
     @Test
+    fun taskMessageDefinesNavigationCompletionBoundary() {
+        val task = AgentPrompts.buildTaskMessage("打开支付宝，进入芭芭农场")
+        assertTrue(task.contains("打开/进入某个应用或指定页面"))
+        assertTrue(task.contains("当前屏幕已经显示该目标应用/页面时，立即使用 finish"))
+        assertTrue(task.contains("不要继续点击该页面内的签到、领取、浇水、施肥"))
+        assertTrue(task.contains("只有用户明确要求这些页面内操作时才继续"))
+    }
+
+    @Test
+    fun systemPromptDefinesNavigationTaskBoundary() {
+        val prompt = AgentPrompts.buildSystemPrompt(listOf("支付宝"), 1080, 2400)
+        assertTrue(prompt.contains("用户只要求打开应用或进入指定页面时"))
+        assertTrue(prompt.contains("立即输出 finish"))
+        assertTrue(prompt.contains("不得继续点击目标页面内的签到、领取奖励"))
+        assertTrue(prompt.contains("这个动作是否仍然是到达用户目标所必需的"))
+    }
+
+    @Test
     fun taskGoalIsIncludedInTaskMessageAndEveryObservation() {
         val goal = "打开设置，查看 Android 版本"
         val task = AgentPrompts.buildTaskMessage(goal)
