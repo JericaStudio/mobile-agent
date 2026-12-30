@@ -614,7 +614,7 @@ class ModelManager(
                 }
             }
             val have = if (part.isFile) part.length() else 0L
-            val remaining = if (option.sizeBytes > 0L) (option.sizeBytes - have).coerceAtLeast(0L) else 1_500_000_000L
+            val remaining = if (option.sizeBytes > 0L) (option.sizeBytes - have).coerceAtLeast(0L) else (1_500_000_000L - have).coerceAtLeast(0L)
             if (dir.usableSpace < remaining + RESERVE_BYTES) {
                 throw IOException("存储空间不足，还需要约 ${formatSize(remaining + RESERVE_BYTES)} 可用空间")
             }
