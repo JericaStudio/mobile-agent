@@ -1,5 +1,6 @@
 package com.jerica.agent.agent
 
+import com.jerica.agent.model.ChatMessage
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
