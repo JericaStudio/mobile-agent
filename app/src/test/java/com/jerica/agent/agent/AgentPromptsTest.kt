@@ -221,6 +221,19 @@ class AgentPromptsTest {
     }
 
     @Test
+    fun systemPromptIncludesDeviceAndroidVersionAndDirectAnswerRule() {
+        val prompt = AgentPrompts.buildSystemPrompt(
+            listOf("设置"),
+            1080,
+            2400,
+            androidVersion = "16 (API 36)",
+        )
+        assertTrue(prompt.contains("【设备信息】Android 版本：16 (API 36)"))
+        assertTrue(prompt.contains("询问本机 Android/安卓系统版本时"))
+        assertTrue(prompt.contains("禁止调用 open_app"))
+    }
+
+    @Test
     fun systemPromptRequestsConciseActionRationale() {
         val prompt = AgentPrompts.buildSystemPrompt(listOf("设置", "相机"), 1080, 2400)
         assertTrue(prompt.contains("简短的操作依据"))
