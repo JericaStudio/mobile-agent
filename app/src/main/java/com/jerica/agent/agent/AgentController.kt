@@ -1265,12 +1265,12 @@ class AgentController(
                 """
                 你是手机屏幕视觉识别器。只根据输入截图识别当前可见内容，不要执行操作，也不要猜测屏幕外的信息。
                 截图像素尺寸：${visionWidth} x ${visionHeight}。
-                只输出一个 JSON 对象，不要 Markdown、代码围栏或解释文字。
-                格式：
-                {"screen_summary":"简短描述","has_scrollable":false,"visible_texts":["相关可见文字"],"elements":[{"id":0,"role":"按钮","text":"按钮文字","desc":"","center_x":120,"center_y":240,"clickable":true,"editable":false,"scrollable":false,"long_clickable":false,"enabled":true}]}
-                通常优先识别用户任务和主模型视觉提示直接相关的控件，不要罗列无关导航项、装饰图标或整屏文字；若用户消息明确要求备用完整扫描，则改为识别当前页面最明显的真实控件。
-                最多返回 12 个相关元素和 12 条相关可见文字；若目标确实不存在，返回空数组，不得猜测或用无关元素凑数。
-                坐标必须使用当前缩放截图的像素坐标。id 从 0 连续递增。只报告截图中真实可见且坐标明确的控件。
+                只输出一个完整 JSON 对象，不要 Markdown、代码围栏、注释或解释文字。
+                固定格式：
+                {"screen_summary":"页面简述","has_scrollable":false,"visible_texts":["关键文字"],"elements":[{"id":0,"role":"按钮","text":"控件文字","cx":120,"cy":240,"clickable":true}]}
+                只识别与用户任务和主模型提示直接相关的控件；若用户消息要求备用完整扫描，则识别最明显的真实控件。
+                最多 8 个元素、8 条文字。目标不存在时返回空数组，不得猜测。
+                坐标是当前缩放截图的像素中心点。字段只使用示例中的名称；id 从 0 连续递增。每个元素只保留必要字段。
                 """.trimIndent(),
             ),
             ChatMessage(
@@ -1291,11 +1291,11 @@ class AgentController(
         var rawVision = models.vision.generate(
             messages = visionMessages,
             imageJpeg = jpeg,
-            config = GenerationConfig(maxTokens = 192, temperature = 0.1f, topP = 0.9f),
+            config = GenerationConfig(maxTokens = 320, temperature = 0f, topP = 1f),
         )
         var inferenceMs = SystemClock.elapsedRealtime() - visionStart
         var visual = try {
-            VisionObservationParser.parse(rawVision, visionWidth, visionHeight, maxElements = 16)
+            VisionObservationParser.parse(rawVision, visionWidth, visionHeight, maxElements = 8)
         } catch (t: Throwable) {
             throw ModelException("视觉模型输出无法解析：${t.message ?: "JSON 格式错误"}")
         }
@@ -1311,7 +1311,7 @@ class AgentController(
             rawVision = models.vision.generate(
                 messages = fallbackMessages,
                 imageJpeg = jpeg,
-                config = GenerationConfig(maxTokens = 160, temperature = 0.1f, topP = 0.9f),
+                config = GenerationConfig(maxTokens = 256, temperature = 0f, topP = 1f),
             )
             inferenceMs += SystemClock.elapsedRealtime() - fallbackStart
             visual = try {
@@ -1338,7 +1338,7 @@ class AgentController(
             elements = mappedElements,
             visibleTexts = visual.visibleTexts,
             hasScrollable = visual.hasScrollable,
-            truncated = visual.elements.size >= 16,
+            truncated = visual.elements.size >= 8,
             visualMode = true,
             visualSummary = visual.summary,
             visualFrameHash = jpeg.contentHashCode(),
