@@ -390,7 +390,7 @@ class AgentController(
                 Log.w(
                     TAG,
                     "action_parse_failed attempt=$parseFailures step=$step reason=${parsed.reason} " +
-                        "rawChars=${raw.length} rawSnippet=${(parsed.rawSnippet ?: raw).replace(Regex("\\\\s+"), " ").take(240)}",
+                        "rawChars=${raw.length} rawSnippet=${(parsed.rawSnippet ?: raw).replace(Regex("\\s+"), " ").take(240)}",
                 )
                 conversation.add(ChatMessage("assistant", raw.trim().take(1200)))
                 timeline.add(
