@@ -475,7 +475,7 @@ class AgentController(
                 val summary = args.rawString("summary")?.trim().orEmpty().ifBlank {
                     action.thought.ifBlank { "任务已结束。" }
                 }
-                conversation.add(ChatMessage("assistant", action.canonicalJson))
+                conversation.add(ChatMessage("assistant", raw.trim().take(1200)))
 
                 var verifyNote: String? = null
                 var rejectedBySecondary = false
@@ -551,7 +551,7 @@ class AgentController(
             // it again cannot change the screen, so intercept it and make the
             // failure explicit instead of burning the remaining step budget.
             if (lastActionKey != null && action.actionKey == lastActionKey) {
-                conversation.add(ChatMessage("assistant", action.canonicalJson))
+                conversation.add(ChatMessage("assistant", raw.trim().take(1200)))
                 timeline.add(
                     TimelineItem(
                         kind = TimelineKind.STEP,
@@ -577,7 +577,7 @@ class AgentController(
             val target: PromptElement? = targetId?.let { id -> snapshot.elements.firstOrNull { it.id == id } }
 
             if (snapshot.isSelf && action.type in SELF_BLOCKED_ACTIONS) {
-                conversation.add(ChatMessage("assistant", action.canonicalJson))
+                conversation.add(ChatMessage("assistant", raw.trim().take(1200)))
                 val fb = "当前界面是 Jerica 自己的界面，不能在这里执行「${action.type.wire}」。" +
                     "需要操作手机时请用 open_app 打开目标应用，args 的 name 填应用名称；不需要操作手机时直接 finish 回答用户。"
                 timeline.add(
@@ -602,7 +602,7 @@ class AgentController(
                     "当前可用编号为 ${snapshot.elements.first().id}–${snapshot.elements.last().id}（共 ${snapshot.elements.size} 个）"
                 }
                 val fb = "元素编号 [$targetId] 不存在，$available。请只使用【当前界面】中列出的编号。"
-                conversation.add(ChatMessage("assistant", action.canonicalJson))
+                conversation.add(ChatMessage("assistant", raw.trim().take(1200)))
                 timeline.add(
                     TimelineItem(
                         kind = TimelineKind.STEP,
@@ -643,7 +643,7 @@ class AgentController(
                     action = action.type.wire,
                 ),
             )
-            conversation.add(ChatMessage("assistant", action.canonicalJson))
+            conversation.add(ChatMessage("assistant", raw.trim().take(1200)))
 
             if (risk != null) {
                 val detail = buildString {
