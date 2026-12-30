@@ -84,8 +84,10 @@ class AgentPromptsTest {
             budgetChars = 1200,
             isSelf = true,
         )
-        assertTrue(messages[0].content.contains("open_app"))
+        assertTrue(messages[0].content.contains("只有确实需要时才建议 open_app"))
+        assertTrue(messages[0].content.contains("信息问答、解释或无需操作手机的请求"))
         assertTrue(messages[1].content.contains("Jerica 助手自己的界面"))
+        assertTrue(messages[1].content.contains("普通问答或无需操作手机的请求应 finish"))
         assertFalse(messages[1].content.contains("当前界面元素"))
     }
 
