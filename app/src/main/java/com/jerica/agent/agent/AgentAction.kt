@@ -228,7 +228,10 @@ object ActionParser {
                 val pkg = args.rawString("package", "package_name", "pkg", "packageName", "包名")?.trim().orEmpty()
                 val name = args.rawString("name", "app", "app_name", "appName", "application", "label", "应用", "应用名")?.trim().orEmpty()
                 if (pkg.isBlank() && name.isBlank()) {
-                    return ActionParseResult.Failure("open_app 需要 name（应用名）或 package（包名）")
+                    return ActionParseResult.Failure(
+                        "open_app 需要 name（应用名）或 package（包名）",
+                        raw.take(240),
+                    )
                 }
                 success(type, thought, buildJsonObject {
                     if (pkg.isNotBlank()) put("package", pkg)
