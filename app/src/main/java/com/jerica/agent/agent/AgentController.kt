@@ -776,7 +776,7 @@ class AgentController(
     // Primary model generation & context fitting
     // ---------------------------------------------------------------------
 
-    private suspend fun generatePrimary(history: List<ChatMessage>): String {
+    private suspend fun generatePrimary(history: MutableList<ChatMessage>): String {
         val engine = models.primary
         val nCtx = engine.contextSize()
         val replyTokens = AgentPrompts.primaryReplyTokens(nCtx)
@@ -828,75 +828,75 @@ class AgentController(
      * when the context window is small.
      */
     private suspend fun fitConversationForPrimary(
-        full: List<ChatMessage>,
+        full: MutableList<ChatMessage>,
         engine: LlamaEngine,
         nCtx: Int,
         replyTokens: Int,
     ): List<ChatMessage> {
-        val limit = (nCtx - replyTokens).coerceAtLeast(256)
-        val current = full.toMutableList()
+        // Keep a small safety margin for chat-template tokens and avoid running
+        // every turn right against the context boundary.
+        val limit = (nCtx - replyTokens - 96).coerceAtLeast(256)
         suspend fun tokens(list: List<ChatMessage>): Int = engine.promptTokenCount(list)
-        if (tokens(current) <= limit) return current
 
-        // Stage 1: compact older observations, oldest first.
-        for (i in 2 until current.lastIndex) {
-            if (current[i].role != "user") continue
-            val original = current[i].content
-            val compacted = AgentPrompts.compactObservation(original)
-            if (compacted.length + 20 < original.length) {
-                current[i] = ChatMessage("user", compacted)
-                if (tokens(current) <= limit) return current
+        var promptTokens = tokens(full)
+        if (promptTokens <= limit) return full
+
+        val beforeCount = full.size
+        val compacted = AgentPrompts.compactConversationHistory(
+            full,
+            keepRecentMessages = 4,
+            maxSummaryChars = 900,
+        )
+        if (compacted.size < full.size) {
+            full.clear()
+            full.addAll(compacted)
+            promptTokens = tokens(full)
+            Log.i(
+                TAG,
+                "prompt_history_compacted oldMessages=$beforeCount newMessages=${full.size} " +
+                    "summaryChars=${full.getOrNull(2)?.content?.length ?: 0} promptTokens=$promptTokens limit=$limit",
+            )
+        }
+
+        // If the compacted summary is still too large, shrink only that summary.
+        // It is persisted in the conversation so the prefix stays stable later.
+        if (promptTokens > limit && full.size > 2 &&
+            full[2].content.startsWith("【较早步骤摘要】")
+        ) {
+            var summary = full[2].content
+            while (promptTokens > limit && summary.length > 120) {
+                summary = summary.take((summary.length * 0.65f).toInt().coerceAtLeast(120)).trimEnd() + "…"
+                full[2] = ChatMessage("user", summary)
+                promptTokens = tokens(full)
             }
         }
 
-        // Stage 2: drop the oldest (assistant, observation) pair, keeping the
-        // system prompt, the original task and the newest messages.
-        while (current.size > 5) {
-            val removeEnd = minOf(4, current.lastIndex)
-            if (removeEnd <= 2) break
-            current.subList(2, removeEnd).clear()
-            if (tokens(current) <= limit) return current
-        }
-
-        // Stage 3: trim the current observation from its tail.
-        while (true) {
-            val t = tokens(current)
-            if (t <= limit) return current
-            val lastIndex = current.lastIndex
-            if (lastIndex < 1) break
-            val last = current[lastIndex].content
+        // Finally trim only the newest observation. Older messages are left
+        // untouched, preventing a fresh cache-prefix break on every turn.
+        while (promptTokens > limit) {
+            val lastIndex = full.lastIndex
+            if (lastIndex < 1 || full[lastIndex].role != "user") break
+            val last = full[lastIndex].content
             if (last.length <= 240) break
-            val cut = (last.length * 0.78).toInt().coerceAtLeast(200)
+            val cut = (last.length * 0.78f).toInt().coerceAtLeast(200)
             val shortened = last.take(cut).substringBeforeLast('\n').trimEnd() +
                 "\n（界面元素过多，为适配上下文已省略后半部分）"
             if (shortened.length >= last.length) break
-            current[lastIndex] = ChatMessage("user", shortened)
+            full[lastIndex] = ChatMessage("user", shortened)
+            promptTokens = tokens(full)
         }
 
-        val finalTokens = tokens(current)
-        if (finalTokens > limit) {
+        if (promptTokens > limit) {
             throw ModelException(
-                "主模型上下文空间不足：提示词约 $finalTokens tokens，上下文上限 $nCtx（还需为回复预留 $replyTokens）。" +
+                "主模型上下文空间不足：提示词约 $promptTokens tokens，上下文上限 $nCtx（还需为回复预留 $replyTokens）。" +
                     "请在设置中把主模型上下文提高到 4096 或更高。",
             )
         }
-        return current
-    }
-
-    private fun previewThought(raw: String): String {
-        val match = Regex("\"thought\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.){0,1200})").find(raw)
-        if (match != null) {
-            return match.groupValues[1]
-                .replace("\\n", " ")
-                .replace("\\\"", "\"")
-                .replace(Regex("\\s+"), " ")
-                .trim()
-                .take(260)
-        }
-        var text = raw.trimStart()
-        if (text.startsWith("{")) text = text.removePrefix("{").trimStart()
-        text = text.removePrefix("\"thought\"").trimStart().removePrefix(":").trimStart().trimStart('"')
-        return text.replace(Regex("\\s+"), " ").take(260)
+        Log.d(
+            TAG,
+            "prompt_fit promptTokens=$promptTokens limit=$limit messages=${full.size}",
+        )
+        return full
     }
 
     // ---------------------------------------------------------------------
