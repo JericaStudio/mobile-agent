@@ -33,7 +33,6 @@ class AgentPromptsTest {
         assertFalse(
             shouldVerifyFinish(
                 summary = "已进入芭芭农场",
-                appLabel = "支付宝",
                 elements = elements,
                 visibleTexts = visible,
                 previousRejections = 0,
