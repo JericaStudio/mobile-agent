@@ -68,7 +68,7 @@ class AgentPromptsTest {
         assertTrue(text.contains("open_app"))
         assertTrue(text.contains("finish"))
         assertTrue(text.contains("只有用户目标确实要求打开或操作其他应用时"))
-        assertTrue(text.contains("普通问答、设备信息查询或解释请求应直接 finish"))
+        assertTrue(text.contains("如果用户是在询问信息、寻求解释或要求直接回答，不要打开应用，使用 finish"))
         // Weak local models tend to echo a bundle id that appears in the prompt
         // back as the app name, so the self-screen text must not contain one.
         assertFalse(text.contains("com.jerica.agent"))
