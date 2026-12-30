@@ -224,7 +224,7 @@ class AgentPromptsTest {
     fun systemPromptRequestsConciseActionRationale() {
         val prompt = AgentPrompts.buildSystemPrompt(listOf("设置", "相机"), 1080, 2400)
         assertTrue(prompt.contains("简短的操作依据"))
-        assertTrue(prompt.contains("不输出详细思维链"))
+        assertTrue(prompt.contains("不要输出详细思维链"))
         assertTrue(prompt.contains("不要照抄"))
         assertTrue(prompt.contains("[可滚动]"))
     }
