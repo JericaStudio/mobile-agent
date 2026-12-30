@@ -222,6 +222,7 @@ object AgentPrompts {
         val sb = StringBuilder()
         if (!goal.isNullOrBlank()) {
             sb.append("【用户任务】").append(goal.oneLine(300)).append("\n")
+            sb.append("【任务边界】只要求打开/进入应用或页面时，目标页面一旦显示就立即 finish；不要继续操作页面内部功能，除非用户明确要求。\n")
         }
         if (!feedback.isNullOrBlank()) {
             sb.append("【上一步结果】").append(feedback.oneLine(220)).append("\n")
