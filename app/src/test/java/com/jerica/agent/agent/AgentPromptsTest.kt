@@ -67,6 +67,8 @@ class AgentPromptsTest {
         assertFalse(text.contains("[0]"))
         assertTrue(text.contains("open_app"))
         assertTrue(text.contains("finish"))
+        assertTrue(text.contains("只有用户目标确实要求打开或操作其他应用时"))
+        assertTrue(text.contains("普通问答、设备信息查询或解释请求应直接 finish"))
         // Weak local models tend to echo a bundle id that appears in the prompt
         // back as the app name, so the self-screen text must not contain one.
         assertFalse(text.contains("com.jerica.agent"))
@@ -167,6 +169,23 @@ class AgentPromptsTest {
         )
         assertTrue(observation.contains("【用户任务】$goal"))
         assertTrue(observation.indexOf("【用户任务】") < observation.indexOf("【当前界面】"))
+    }
+
+    @Test
+    fun androidVersionQuestionAddsFinishOnlyConstraintToObservation() {
+        val text = AgentPrompts.buildObservation(
+            appLabel = "Jerica",
+            packageName = "com.jerica.agent",
+            width = 1080,
+            height = 2400,
+            elements = emptyList(),
+            isSelf = true,
+            goal = "本机的安卓版本是多少",
+        )
+        assertTrue(text.contains("这是设备信息问答"))
+        assertTrue(text.contains("直接使用系统提示中的【设备信息】回答"))
+        assertTrue(text.contains("输出 finish"))
+        assertTrue(text.contains("禁止输出 open_app"))
     }
 
     @Test
