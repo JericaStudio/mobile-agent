@@ -86,7 +86,7 @@ class AgentController(
             return
         }
         val settings = settingsStore.settings.value
-        Log.i(TAG, "task_start goalChars=\${goal.length} maxSteps=\${settings.maxSteps} visual=\${settings.visualModeEnabled} gpu=\${settings.gpuAcceleration}")
+        Log.i(TAG, "task_start goalChars=${goal.length} maxSteps=${settings.maxSteps} visual=${settings.visualModeEnabled} gpu=${settings.gpuAcceleration}")
         if (!AgentAccessibilityService.connected.value || AgentAccessibilityService.instance == null) {
             notice(
                 "尚未开启无障碍服务",
@@ -260,7 +260,7 @@ class AgentController(
         updateLive { it.copy(phase = AgentPhase.THINKING, headline = "正在加载主模型（首次加载需要几秒）…", streaming = "") }
         val modelLoadStart = SystemClock.elapsedRealtime()
         models.primary.ensureLoaded()
-        Log.i(TAG, "model_ready role=primary elapsedMs=\${SystemClock.elapsedRealtime() - modelLoadStart}")
+        Log.i(TAG, "model_ready role=primary elapsedMs=${SystemClock.elapsedRealtime() - modelLoadStart}")
         val initialSettings = settingsStore.settings.value
         val visualMode = initialSettings.visualModeEnabled
         if (visualMode) {
@@ -278,7 +278,7 @@ class AgentController(
                 nBatch = 512,
                 useGpu = initialSettings.gpuAcceleration,
             )
-            Log.i(TAG, "model_ready role=vision elapsedMs=\${SystemClock.elapsedRealtime() - visionLoadStart}")
+            Log.i(TAG, "model_ready role=vision elapsedMs=${SystemClock.elapsedRealtime() - visionLoadStart}")
         }
 
         val dm = service.resources.displayMetrics
@@ -336,9 +336,9 @@ class AgentController(
             val snapshot = captureObservation(service, visualMode, goal, visionHint)
             Log.i(
                 TAG,
-                "screen_observed step=\$step mode=\${if (snapshot.visualMode) "screenshot" else "accessibility"} " +
-                    "app=\${snapshot.appLabel} elements=\${snapshot.elements.size} texts=\${snapshot.visibleTexts.size} " +
-                    "elapsedMs=\${SystemClock.elapsedRealtime() - observeStart}",
+                "screen_observed step=$step mode=${if (snapshot.visualMode) "screenshot" else "accessibility"} " +
+                    "app=${snapshot.appLabel} elements=${snapshot.elements.size} texts=${snapshot.visibleTexts.size} " +
+                    "elapsedMs=${SystemClock.elapsedRealtime() - observeStart}",
             )
             var secondaryUsable = settings.secondaryEnabled &&
                 !settings.secondaryModelPath.isNullOrBlank() && !secondaryBlocked
@@ -649,7 +649,7 @@ class AgentController(
                         tokensPerSecond = it.tokensPerSecond,
                     )
                 }
-                Log.i(TAG, "task_finished step=\$step verified=\${verifyNote != null}")
+                Log.i(TAG, "task_finished step=$step verified=${verifyNote != null}")
                 AgentForegroundService.stop(appContext)
                 return
             }
@@ -886,8 +886,8 @@ class AgentController(
             val result = executeAction(service, snapshot, action, target)
             Log.i(
                 TAG,
-                "action_result step=\$step action=\${action.type.wire} ok=\${result.ok} " +
-                    "elapsedMs=\${SystemClock.elapsedRealtime() - actionStart}",
+                "action_result step=$step action=${action.type.wire} ok=${result.ok} " +
+                    "elapsedMs=${SystemClock.elapsedRealtime() - actionStart}",
             )
             timeline.update(stepCard.id) {
                 it.copy(ok = result.ok, meta = "参数：${action.args}\n结果：${result.message}")
@@ -1425,7 +1425,7 @@ class AgentController(
             goal = prev.goal,
             tokensPerSecond = prev.tokensPerSecond,
         )
-        Log.i(TAG, "task_stopped step=\${prev.step}")
+        Log.i(TAG, "task_stopped step=${prev.step}")
         timeline.add(
             TimelineItem(
                 kind = TimelineKind.NOTICE,
@@ -1444,7 +1444,7 @@ class AgentController(
             is OutOfMemoryError -> "内存不足，请降低上下文长度、关闭其他应用，或换用更小的模型"
             else -> t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
         }
-        Log.e(TAG, "task_failed step=\${_live.value.step} type=\${t.javaClass.simpleName} message=\${message.take(160)}", t)
+        Log.e(TAG, "task_failed step=${_live.value.step} type=${t.javaClass.simpleName} message=${message.take(160)}", t)
         finishWithError("任务中止", message, _live.value.step)
     }
 
