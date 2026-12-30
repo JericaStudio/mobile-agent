@@ -991,11 +991,6 @@ class AgentController(
         ActionResult(false, "没有应用可以打开该链接：${t.message ?: "未知错误"}")
     }
 
-    /**
-     * Waits at least [minWaitMs], then polls the screen until two consecutive
-     * captures are identical (or [STABLE_MAX_WAIT_MS] elapses). Returns the
-     * last snapshot so the caller can compare signatures.
-     */
     /** Uses shorter initial settling delays for quick gestures; stability polling remains enabled. */
     private fun observationDelayFor(action: ActionType, configuredDelayMs: Int): Int = when (action) {
         ActionType.TAP,
@@ -1011,6 +1006,11 @@ class AgentController(
         else -> configuredDelayMs
     }
 
+    /**
+     * Waits at least [minWaitMs], then polls the screen until two consecutive
+     * captures are identical (or [STABLE_MAX_WAIT_MS] elapses). Returns the
+     * last snapshot so the caller can compare signatures.
+     */
     private suspend fun awaitScreenStable(service: AgentAccessibilityService, minWaitMs: Int): ScreenSnapshot {
         delay(minWaitMs.coerceIn(250, 2500).toLong())
         var prev = service.captureScreen()
