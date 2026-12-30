@@ -822,10 +822,10 @@ class AgentController(
     }
 
     /**
-     * Keeps the prefix (system prompt + first task description) stable so the
-     * native KV cache can be reused, compacts older observations, then drops
-     * the oldest turns and finally trims the newest observation from the tail
-     * when the context window is small.
+     * Keeps the system prompt and original task fixed, compacts old interaction
+     * history only when the prompt exceeds its budget, and persists that summary
+     * so later turns do not repeatedly invalidate the native KV-cache prefix.
+     * Only the newest observation is trimmed as a final fallback.
      */
     private suspend fun fitConversationForPrimary(
         full: MutableList<ChatMessage>,
