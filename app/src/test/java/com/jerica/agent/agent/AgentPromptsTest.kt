@@ -197,7 +197,8 @@ class AgentPromptsTest {
         assertTrue(prompt.contains("finish"))
         // Tiny local models only reliably emit JSON when the prompt shows a JSON
         // template; keep it abstract so the task's content is not echoed back.
-        assertTrue(prompt.contains("""{"thought":"我的想法","action":"动作名","args":{...}}"""))
+        assertTrue(prompt.contains("""{"thought":"我的想法","action":"动作名","args":{...},"vision_hint":"下一次截图重点识别的控件或区域"}"""))
+        assertTrue(prompt.contains("vision_hint：可选的下一屏定向识别提示"))
     }
 
     @Test
