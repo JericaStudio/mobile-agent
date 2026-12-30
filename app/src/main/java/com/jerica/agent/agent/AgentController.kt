@@ -602,14 +602,16 @@ class AgentController(
                 continue
             }
 
-            if (targetId != null && target == null) {
+            val targetRequired = action.type in setOf(ActionType.TAP, ActionType.LONG_PRESS, ActionType.TYPE)
+            if (targetRequired && (targetId == null || target == null)) {
                 invalidTargetStreak++
                 val available = if (snapshot.elements.isEmpty()) {
                     "当前界面没有任何可操作元素"
                 } else {
                     "当前可用编号为 ${snapshot.elements.first().id}–${snapshot.elements.last().id}（共 ${snapshot.elements.size} 个）"
                 }
-                val fb = "元素编号 [$targetId] 不存在，$available。当前屏幕没有可验证的点击目标，禁止猜测编号或改用坐标盲点；请先 wait 重新观察，若仍无界面信息则 ask_user 请求用户接管，或 finish 说明无法读取页面。"
+                val targetDescription = targetId?.let { "元素编号 [$it] 不存在" } ?: "动作缺少有效元素编号"
+                val fb = "$targetDescription，$available。当前屏幕没有可验证的操作目标，禁止猜测编号或改用坐标盲点；请先 wait 重新观察，若仍无界面信息则 ask_user 请求用户接管，或 finish 说明无法读取页面。"
                 Log.w(TAG, "invalid_target step=$step id=$targetId streak=$invalidTargetStreak elements=${snapshot.elements.size}")
                 conversation.add(ChatMessage("assistant", raw.trim().take(1200)))
                 timeline.add(
@@ -633,7 +635,7 @@ class AgentController(
                 }
                 pendingFeedback = fb
                 continue
-            } else if (targetId != null) {
+            } else if (targetRequired) {
                 invalidTargetStreak = 0
             }
 
