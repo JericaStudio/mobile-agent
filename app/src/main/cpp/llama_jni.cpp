@@ -847,9 +847,11 @@ Java_com_jerica_agent_model_VisionNative_nativeGenerate(
                             reinterpret_cast<jbyte *>(image_bytes.data()));
     if (env->ExceptionCheck()) return nullptr;
 
+    const auto vision_start = std::chrono::steady_clock::now();
     auto bitmap_result = mtmd_helper_bitmap_init_from_buf(
             session->mtmd, image_bytes.data(), image_bytes.size(),
             false, mtmd_helper_init_opt_default());
+    const auto bitmap_done = std::chrono::steady_clock::now();
     if (bitmap_result.bitmap == nullptr) {
         throw_illegal_state(env, "libmtmd 无法解码屏幕截图（请使用 JPEG 或 PNG）");
         return nullptr;
@@ -867,6 +869,7 @@ Java_com_jerica_agent_model_VisionNative_nativeGenerate(
     }
     const int32_t tokenize_rc = mtmd_tokenize(
             session->mtmd, chunks, &input_text, bitmaps, 1);
+    const auto tokenize_done = std::chrono::steady_clock::now();
     mtmd_bitmap_free(bitmap_result.bitmap);
     if (bitmap_result.video_ctx != nullptr) mtmd_helper_video_free(bitmap_result.video_ctx);
     if (tokenize_rc != 0) {
@@ -880,6 +883,7 @@ Java_com_jerica_agent_model_VisionNative_nativeGenerate(
     const int32_t eval_rc = mtmd_helper_eval_chunks(
             session->mtmd, session->ctx, chunks, 0, 0,
             session->n_batch, true, &n_past);
+    const auto prefill_done = std::chrono::steady_clock::now();
     const size_t prompt_tokens = mtmd_helper_get_n_tokens(chunks);
     mtmd_input_chunks_free(chunks);
     if (eval_rc != 0) {
@@ -941,6 +945,7 @@ Java_com_jerica_agent_model_VisionNative_nativeGenerate(
     };
 
     int generated = 0;
+    const auto decode_start = std::chrono::steady_clock::now();
     for (int i = 0; i < remaining; ++i) {
         if (session->cancel.load(std::memory_order_relaxed)) break;
         const llama_token token = llama_sampler_sample(sampler, session->ctx, -1);
@@ -973,9 +978,19 @@ Java_com_jerica_agent_model_VisionNative_nativeGenerate(
     if (callback_cls != nullptr) env->DeleteLocalRef(callback_cls);
     llama_memory_clear(llama_get_memory(session->ctx), true);
     session->cancel.store(false, std::memory_order_relaxed);
+    const auto decode_done = std::chrono::steady_clock::now();
+    const auto ms = [](auto from, auto to) {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(to - from).count();
+    };
 
-    LOGI("VISION_INFER image_bytes=%d prompt_tokens=%zu generated_tokens=%d n_past=%d gpu_layers=vision-configured",
-         image_size, prompt_tokens, generated, static_cast<int>(n_past));
+    LOGI("VISION_INFER image_bytes=%d prompt_tokens=%zu generated_tokens=%d n_past=%d "
+         "bitmap_ms=%lld tokenize_ms=%lld prefill_ms=%lld decode_ms=%lld total_ms=%lld",
+         image_size, prompt_tokens, generated, static_cast<int>(n_past),
+         static_cast<long long>(ms(vision_start, bitmap_done)),
+         static_cast<long long>(ms(bitmap_done, tokenize_done)),
+         static_cast<long long>(ms(tokenize_done, prefill_done)),
+         static_cast<long long>(ms(decode_start, decode_done)),
+         static_cast<long long>(ms(vision_start, decode_done)));
     return utf8_to_jstring(env, full);
 }
 
