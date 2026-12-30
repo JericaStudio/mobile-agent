@@ -998,15 +998,18 @@ Java_com_jerica_agent_model_VisionNative_nativeGenerate(
     if (sampler != nullptr) llama_sampler_free(sampler);
     if (callback_cls != nullptr) env->DeleteLocalRef(callback_cls);
     llama_memory_clear(llama_get_memory(session->ctx), true);
+    const bool was_cancelled = session->cancel.load(std::memory_order_relaxed);
+    const bool hit_generation_limit = generated >= remaining && !was_cancelled;
     session->cancel.store(false, std::memory_order_relaxed);
     const auto decode_done = std::chrono::steady_clock::now();
     const auto ms = [](auto from, auto to) {
         return std::chrono::duration_cast<std::chrono::milliseconds>(to - from).count();
     };
 
-    LOGI("VISION_INFER image_bytes=%d prompt_tokens=%zu generated_tokens=%d n_past=%d "
+    LOGI("VISION_INFER image_bytes=%d prompt_tokens=%zu generated_tokens=%d max_tokens=%d hit_limit=%d cancelled=%d n_past=%d "
          "bitmap_ms=%lld tokenize_ms=%lld prefill_ms=%lld decode_ms=%lld total_ms=%lld",
-         image_size, prompt_tokens, generated, static_cast<int>(n_past),
+         image_size, prompt_tokens, generated, remaining,
+         hit_generation_limit ? 1 : 0, was_cancelled ? 1 : 0, static_cast<int>(n_past),
          static_cast<long long>(ms(vision_start, bitmap_done)),
          static_cast<long long>(ms(bitmap_done, tokenize_done)),
          static_cast<long long>(ms(tokenize_done, prefill_done)),
