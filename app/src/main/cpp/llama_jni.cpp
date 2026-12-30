@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <chrono>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -42,6 +43,7 @@ struct JericaSession {
     int n_batch = 0;
     int n_threads = 0;
     int n_vocab = 0;
+    int last_prompt_tokens = 0;
     std::vector<llama_token> cached_prompt;
     std::atomic<bool> cancel{false};
     std::mutex mutex;
@@ -284,6 +286,14 @@ Java_com_jerica_agent_model_LlamaNative_nativeFree(JNIEnv *, jobject, jlong hand
 }
 
 JNIEXPORT jint JNICALL
+Java_com_jerica_agent_model_LlamaNative_nativeLastPromptTokenCount(
+        JNIEnv *, jobject, jlong handle) {
+    auto * session = reinterpret_cast<JericaSession *>(handle);
+    if (session == nullptr) return 0;
+    return static_cast<jint>(session->last_prompt_tokens);
+}
+
+JNIEXPORT jint JNICALL
 Java_com_jerica_agent_model_LlamaNative_nativeContextSize(JNIEnv *, jobject, jlong handle) {
     auto * session = reinterpret_cast<JericaSession *>(handle);
     if (session == nullptr || session->ctx == nullptr) return 0;
@@ -382,8 +392,12 @@ Java_com_jerica_agent_model_LlamaNative_nativeGenerate(
     std::lock_guard<std::mutex> lock(session->mutex);
     session->cancel.store(false, std::memory_order_relaxed);
 
+    const auto total_start = std::chrono::steady_clock::now();
     const std::string prompt = jstring_to_utf8(env, jprompt);
+    const auto tokenize_start = std::chrono::steady_clock::now();
     std::vector<llama_token> tokens = tokenize_text(session->vocab, prompt, false, true);
+    const auto tokenize_end = std::chrono::steady_clock::now();
+    session->last_prompt_tokens = static_cast<int>(tokens.size());
     if (tokens.empty()) {
         throw_illegal_state(env, "提示词为空");
         return nullptr;
@@ -422,8 +436,11 @@ Java_com_jerica_agent_model_LlamaNative_nativeGenerate(
     if (common == 0) {
         llama_memory_clear(mem, true);
     }
+    const size_t cache_hit_tokens = common;
+    const size_t cache_miss_tokens = tokens.size() - common;
     session->cached_prompt.clear();
 
+    const auto prefill_start = std::chrono::steady_clock::now();
     llama_batch batch = llama_batch_init(static_cast<int32_t>(session->n_batch), 0, 1);
     bool prompt_ok = true;
     for (size_t offset = common; offset < tokens.size();) {
@@ -450,6 +467,7 @@ Java_com_jerica_agent_model_LlamaNative_nativeGenerate(
         offset += static_cast<size_t>(chunk);
     }
     llama_batch_free(batch);
+    const auto prefill_end = std::chrono::steady_clock::now();
 
     if (!prompt_ok) {
         llama_memory_clear(mem, true);
@@ -484,6 +502,8 @@ Java_com_jerica_agent_model_LlamaNative_nativeGenerate(
 
     std::string full;
     std::string pending;
+    const auto decode_start = std::chrono::steady_clock::now();
+    int generated_tokens = 0;
 
     auto emit_pending = [&](bool flush_all) -> bool {
         if (pending.empty()) return true;
@@ -510,6 +530,7 @@ Java_com_jerica_agent_model_LlamaNative_nativeGenerate(
         llama_token id = llama_sampler_sample(chain, session->ctx, -1);
         if (llama_vocab_is_eog(session->vocab, id)) break;
         llama_sampler_accept(chain, id);
+        ++generated_tokens;
 
         char buf[128];
         int n = llama_token_to_piece(session->vocab, id, buf, sizeof(buf), 0, false);
@@ -535,10 +556,26 @@ Java_com_jerica_agent_model_LlamaNative_nativeGenerate(
         }
     }
     emit_pending(true);
+    const auto decode_end = std::chrono::steady_clock::now();
 
     if (chain != nullptr) llama_sampler_free(chain);
     if (callback_cls != nullptr) env->DeleteLocalRef(callback_cls);
     session->cancel.store(false, std::memory_order_relaxed);
+
+    const auto ms = [](const auto & a, const auto & b) {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(b - a).count();
+    };
+    const double prefill_seconds = std::max(0.001, ms(prefill_start, prefill_end) / 1000.0);
+    const double decode_seconds = std::max(0.001, ms(decode_start, decode_end) / 1000.0);
+    LOGI("INFER prompt_chars=%zu prompt_tokens=%zu tokenize_ms=%lld cache_hit=%zu cache_miss=%zu prefill_ms=%lld prefill_tps=%.2f generated_tokens=%d decode_ms=%lld decode_tps=%.2f threads=%d batch=%d total_ms=%lld",
+         prompt.size(), tokens.size(), static_cast<long long>(ms(tokenize_start, tokenize_end)),
+         cache_hit_tokens, cache_miss_tokens,
+         static_cast<long long>(ms(prefill_start, prefill_end)),
+         cache_miss_tokens / prefill_seconds,
+         generated_tokens, static_cast<long long>(ms(decode_start, decode_end)),
+         generated_tokens / decode_seconds,
+         session->n_threads, session->n_batch,
+         static_cast<long long>(ms(total_start, decode_end)));
     return utf8_to_jstring(env, full);
 }
 

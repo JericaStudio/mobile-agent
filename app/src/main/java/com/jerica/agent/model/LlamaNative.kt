@@ -24,6 +24,8 @@ object LlamaNative {
 
     external fun nativeContextSize(handle: Long): Int
 
+    external fun nativeLastPromptTokenCount(handle: Long): Int
+
     external fun nativeCancel(handle: Long)
 
     external fun nativeChatTemplate(

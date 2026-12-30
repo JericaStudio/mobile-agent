@@ -330,13 +330,10 @@ class LlamaEngine(
         val h = ensureLoadedLocked()
         val nCtx = LlamaNative.nativeContextSize(h)
         val prompt = buildPromptLocked(h, messages)
-        val promptTokens = LlamaNative.nativeTokenCount(h, prompt, false, true)
-        if (promptTokens >= nCtx) {
-            throw ModelException(
-                "${role.displayName}提示词过长（$promptTokens tokens），已达到上下文上限 $nCtx。请缩短对话或提高上下文长度。",
-            )
-        }
-        val effectiveMax = config.maxTokens.coerceAtLeast(1).coerceAtMost(nCtx - promptTokens)
+        // nativeGenerate tokenizes the prompt itself; avoid tokenizing it a second
+        // time here. The native layer enforces the context limit and exposes the
+        // actual token count after generation for stats.
+        val effectiveMax = config.maxTokens.coerceAtLeast(1).coerceAtMost(nCtx - 1)
         val seed = if (config.seed >= 0) config.seed else Random.nextInt(0, Int.MAX_VALUE)
         var emittedTokens = 0
         var firstTokenAt = -1L
@@ -360,6 +357,7 @@ class LlamaEngine(
             )
         }
         val duration = (SystemClock.elapsedRealtime() - start).coerceAtLeast(1L)
+        val promptTokens = LlamaNative.nativeLastPromptTokenCount(h)
         val prefillMs = if (firstTokenAt >= 0L) (firstTokenAt - start).coerceIn(0L, duration) else duration
         val result = GenerationResult(
             text = text,
