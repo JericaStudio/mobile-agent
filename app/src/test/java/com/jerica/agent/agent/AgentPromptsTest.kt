@@ -213,19 +213,18 @@ class AgentPromptsTest {
     }
 
     @Test
-    fun primaryReplyBudgetIsNoLongerCappedAt360Tokens() {
-        assertTrue(AgentPrompts.primaryReplyTokens(4096) >= 1024)
+    fun primaryReplyBudgetIsCappedForFasterLocalInference() {
         assertEquals(AgentPrompts.PRIMARY_MAX_NEW_TOKENS, AgentPrompts.primaryReplyTokens(4096))
         assertEquals(AgentPrompts.PRIMARY_MAX_NEW_TOKENS, AgentPrompts.primaryReplyTokens(8192))
-        assertEquals(512, AgentPrompts.primaryReplyTokens(2048))
-        assertEquals(384, AgentPrompts.primaryReplyTokens(1024))
+        assertEquals(384, AgentPrompts.primaryReplyTokens(2048))
+        assertEquals(256, AgentPrompts.primaryReplyTokens(1024))
     }
 
     @Test
-    fun systemPromptRequestsDetailedChainOfThought() {
+    fun systemPromptRequestsConciseActionRationale() {
         val prompt = AgentPrompts.buildSystemPrompt(listOf("设置", "相机"), 1080, 2400)
-        assertTrue(prompt.contains("思维链"))
-        assertTrue(prompt.contains("完整思考过程"))
+        assertTrue(prompt.contains("简短的操作依据"))
+        assertTrue(prompt.contains("不输出详细思维链"))
         assertTrue(prompt.contains("不要照抄"))
         assertTrue(prompt.contains("[可滚动]"))
     }
