@@ -542,6 +542,7 @@ class AgentController(
 
                 val shouldVerify = shouldVerifyFinish(
                     summary = summary,
+                    appLabel = snapshot.appLabel,
                     elements = snapshot.elements,
                     visibleTexts = snapshot.visibleTexts,
                     previousRejections = finishRejections,
