@@ -1238,17 +1238,33 @@ class AgentController(
         if (!visualMode) return service.captureScreen()
         updateLive { it.copy(headline = "正在截图并识别屏幕…") }
         val metadata = service.currentScreenMetadata()
-        val jpeg = service.captureScreenshotJpeg()
+        // Qwen3-VL does not need the phone's full native resolution for UI controls.
+        // Keep the original display dimensions for coordinate remapping after parsing.
+        val visionMaxDimension = 1280
+        val visionScale = minOf(
+            1f,
+            visionMaxDimension.toFloat() / maxOf(metadata.width, metadata.height).toFloat(),
+        )
+        val visionWidth = (metadata.width * visionScale).toInt().coerceAtLeast(1)
+        val visionHeight = (metadata.height * visionScale).toInt().coerceAtLeast(1)
+        val screenshotStart = SystemClock.elapsedRealtime()
+        val jpeg = service.captureScreenshotJpeg(maxDimension = visionMaxDimension, quality = 82)
+        Log.d(
+            TAG,
+            "screenshot_captured original=${metadata.width}x${metadata.height} " +
+                "vision=${visionWidth}x${visionHeight} bytes=${jpeg.size} " +
+                "elapsedMs=${SystemClock.elapsedRealtime() - screenshotStart}",
+        )
         val visionMessages = listOf(
             ChatMessage(
                 "system",
                 """
                 你是手机屏幕视觉识别器。只根据输入截图识别当前可见内容，不要执行操作，也不要猜测屏幕外的信息。
-                屏幕像素尺寸：${metadata.width} x ${metadata.height}。
+                截图像素尺寸：${visionWidth} x ${visionHeight}。
                 只输出一个 JSON 对象，不要 Markdown、代码围栏或解释文字。
                 格式：
                 {"screen_summary":"简短描述","has_scrollable":false,"visible_texts":["可见文字"],"elements":[{"id":0,"role":"按钮","text":"按钮文字","desc":"","center_x":120,"center_y":240,"clickable":true,"editable":false,"scrollable":false,"long_clickable":false,"enabled":true}]}
-                center_x 和 center_y 必须是截图中的像素坐标，且位于屏幕范围内。元素按从上到下、从左到右排列。只列出真实可见且有操作价值的控件与文字；无法确认可点击时 clickable=false。不要虚构控件 ID，id 从 0 连续递增。
+                坐标必须使用当前缩放截图的像素坐标。按从上到下排列，只列出最重要的可操作控件，最多 40 个；可见文字最多 40 条。不要虚构控件 ID，id 从 0 连续递增。
                 """.trimIndent(),
             ),
             ChatMessage("user", "当前任务：$goal。请识别此刻屏幕上的可见文字、按钮、输入框和滚动区域，并给出像素中心坐标。"),
@@ -1257,16 +1273,29 @@ class AgentController(
         val rawVision = models.vision.generate(
             messages = visionMessages,
             imageJpeg = jpeg,
-            config = GenerationConfig(maxTokens = 384, temperature = 0.1f, topP = 0.9f),
+            config = GenerationConfig(maxTokens = 256, temperature = 0.1f, topP = 0.9f),
         )
-        Log.d(TAG, "vision_inference elapsedMs=\${SystemClock.elapsedRealtime() - visionStart} imageBytes=\${jpeg.size}")
+        val inferenceMs = SystemClock.elapsedRealtime() - visionStart
         val visual = try {
-            VisionObservationParser.parse(rawVision, metadata.width, metadata.height)
+            VisionObservationParser.parse(rawVision, visionWidth, visionHeight)
         } catch (t: Throwable) {
             throw ModelException("视觉模型输出无法解析：${t.message ?: "JSON 格式错误"}")
         }
+        val mappedElements = visual.elements.map { element ->
+            element.copy(
+                cx = (element.cx.toLong() * metadata.width / visionWidth).toInt()
+                    .coerceIn(0, metadata.width - 1),
+                cy = (element.cy.toLong() * metadata.height / visionHeight).toInt()
+                    .coerceIn(0, metadata.height - 1),
+            )
+        }
+        Log.i(
+            TAG,
+            "vision_inference elapsedMs=$inferenceMs promptChars=${visionMessages.sumOf { it.content.length }} " +
+                "outputChars=${rawVision.length} elements=${mappedElements.size}",
+        )
         return metadata.copy(
-            elements = visual.elements,
+            elements = mappedElements,
             visibleTexts = visual.visibleTexts,
             hasScrollable = visual.hasScrollable,
             truncated = visual.elements.size >= 80,
@@ -1308,7 +1337,7 @@ class AgentController(
             val start = SystemClock.elapsedRealtime()
             while (SystemClock.elapsedRealtime() - start < STABLE_MAX_WAIT_MS) {
                 delay(280L)
-                val frame = service.captureScreenshotJpeg()
+                val frame = service.captureScreenshotJpeg(maxDimension = 1280, quality = 82)
                 val nextHash = frame.contentHashCode()
                 val metadata = service.currentScreenMetadata()
                 val next = previous.copy(
