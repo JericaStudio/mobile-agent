@@ -421,8 +421,9 @@ class AgentController(
             val action = (parsed as ActionParseResult.Success).action
             Log.d(
                 TAG,
-                "step=$step action=${action.type.wire} thoughtChars=${action.thought.length} " +
-                    "thoughtLines=${action.thought.count { it == '\n' } + 1}",
+                "action_decision step=$step action=${action.type.wire} args=${action.args} " +
+                    "thought=\\"${action.thought.replace(Regex("\\s+"), " ").take(160)}\\" " +
+                    "screen=${snapshot.appLabel} package=${snapshot.packageName} elements=${snapshot.elements.size}",
             )
             val args = action.args
 
@@ -571,6 +572,12 @@ class AgentController(
                 else -> null
             }
             val target: PromptElement? = targetId?.let { id -> snapshot.elements.firstOrNull { it.id == id } }
+            Log.d(
+                TAG,
+                "action_target step=$step targetId=${target?.id ?: -1} role=${target?.role ?: "none"} " +
+                    "center=${target?.let { "${it.cx},${it.cy}" } ?: "none"} " +
+                    "clickable=${target?.clickable ?: false} enabled=${target?.enabled ?: false}",
+            )
 
             if (snapshot.isSelf && action.type in SELF_BLOCKED_ACTIONS) {
                 conversation.add(ChatMessage("assistant", raw.trim().take(1200)))
@@ -705,6 +712,12 @@ class AgentController(
             val settleDelayMs = observationDelayFor(action.type, settings.stepDelayMs)
             val after = awaitScreenStable(service, settleDelayMs)
             val changed = after.signature() != snapshot.signature()
+            Log.d(
+                TAG,
+                "action_observed step=$step action=${action.type.wire} resultOk=${result.ok} " +
+                    "before=${snapshot.appLabel}/${snapshot.packageName} beforeElements=${snapshot.elements.size} " +
+                    "after=${after.appLabel}/${after.packageName} afterElements=${after.elements.size} changed=$changed",
+            )
             if (changed) {
                 unchangedStreak = 0
                 reflectUsed = false
