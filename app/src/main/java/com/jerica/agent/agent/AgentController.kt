@@ -1244,7 +1244,7 @@ class AgentController(
         val metadata = service.currentScreenMetadata()
         // Qwen3-VL does not need the phone's full native resolution for UI controls.
         // Keep the original display dimensions for coordinate remapping after parsing.
-        val visionMaxDimension = 1280
+        val visionMaxDimension = 1024
         val visionScale = minOf(
             1f,
             visionMaxDimension.toFloat() / maxOf(metadata.width, metadata.height).toFloat(),
@@ -1377,7 +1377,7 @@ class AgentController(
             val start = SystemClock.elapsedRealtime()
             while (SystemClock.elapsedRealtime() - start < STABLE_MAX_WAIT_MS) {
                 delay(280L)
-                val frame = service.captureScreenshotJpeg(maxDimension = 1280, quality = 82)
+                val frame = service.captureScreenshotJpeg(maxDimension = 1024, quality = 82)
                 val nextHash = frame.contentHashCode()
                 val metadata = service.currentScreenMetadata()
                 val next = previous.copy(
