@@ -33,7 +33,10 @@ elseif(JERICA_GPU_BACKEND STREQUAL "VULKAN")
     file(TO_CMAKE_PATH "$ENV{VULKAN_SDK}" _jerica_vulkan_sdk)
     set(_jerica_vulkan_sdk_include "${_jerica_vulkan_sdk}/Include")
     set(_jerica_android_sysroot_include "${_jerica_android_ndk}/toolchains/llvm/prebuilt/windows-x86_64/sysroot/usr/include")
-    set(_jerica_vulkan_library "${_jerica_android_ndk}/toolchains/llvm/prebuilt/windows-x86_64/sysroot/usr/lib/aarch64-linux-android/24/libvulkan.so")
+    # Match the Vulkan loader stub to the app's Android API level. Older stubs may
+    # omit core entry points used by the Vulkan backend (for example vkGetPhysicalDeviceFeatures2).
+    set(_jerica_vulkan_api_level "${CMAKE_SYSTEM_VERSION}")
+    set(_jerica_vulkan_library "${_jerica_android_ndk}/toolchains/llvm/prebuilt/windows-x86_64/sysroot/usr/lib/aarch64-linux-android/${_jerica_vulkan_api_level}/libvulkan.so")
 
     if(NOT EXISTS "${_jerica_android_sysroot_include}/vulkan/vulkan.h")
         message(FATAL_ERROR "Android NDK Vulkan C headers not found: ${_jerica_android_sysroot_include}/vulkan/vulkan.h")
