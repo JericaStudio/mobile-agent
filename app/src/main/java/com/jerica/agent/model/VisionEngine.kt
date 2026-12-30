@@ -37,7 +37,18 @@ class VisionEngine {
 
         freeLocked()
         LlamaRuntime.ensureBackend()
-        val gpuLayers = if (useGpu && LlamaNative.nativeGpuAvailable()) -1 else 0
+        val gpuAvailable = if (useGpu) LlamaNative.nativeGpuAvailable() else false
+        val gpuLayers = if (gpuAvailable) -1 else 0
+        android.util.Log.i(
+            "JericaLlama",
+            "vision_gpu_config requested=$useGpu backendAvailable=$gpuAvailable gpuLayers=$gpuLayers",
+        )
+        if (useGpu && !gpuAvailable) {
+            android.util.Log.w(
+                "JericaLlama",
+                "Vision GPU requested but no GPU backend device is registered; vision will use CPU",
+            )
+        }
         val loaded = withContext(Dispatchers.IO + NonCancellable) {
             val h = try {
                 VisionNative.nativeLoad(
