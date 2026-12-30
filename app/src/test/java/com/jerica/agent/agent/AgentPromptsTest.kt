@@ -23,6 +23,52 @@ class AgentPromptsTest {
     }
 
     @Test
+    fun secondaryFinishVerificationRunsOnlyWhenEvidenceIsWeakOrPreviouslyRejected() {
+        val visible = listOf("芭芭农场", "今日可领水果")
+        val elements = listOf(
+            PromptElement(id = 1, role = "文本", text = "芭芭农场"),
+            PromptElement(id = 2, role = "可点击", text = "今日可领水果", clickable = true),
+        )
+
+        assertFalse(
+            shouldVerifyFinish(
+                summary = "已进入芭芭农场",
+                appLabel = "支付宝",
+                elements = elements,
+                visibleTexts = visible,
+                previousRejections = 0,
+            ),
+        )
+        assertTrue(
+            shouldVerifyFinish(
+                summary = "任务完成",
+                appLabel = "支付宝",
+                elements = elements,
+                visibleTexts = visible,
+                previousRejections = 0,
+            ),
+        )
+        assertTrue(
+            shouldVerifyFinish(
+                summary = "已进入芭芭农场",
+                appLabel = "支付宝",
+                elements = elements,
+                visibleTexts = visible,
+                previousRejections = 1,
+            ),
+        )
+        assertTrue(
+            shouldVerifyFinish(
+                summary = "已进入芭芭农场",
+                appLabel = "支付宝",
+                elements = emptyList(),
+                visibleTexts = emptyList(),
+                previousRejections = 0,
+            ),
+        )
+    }
+
+    @Test
     fun formatsElementsWithIdTextAndCoordinates() {
         val line = AgentPrompts.formatElement(PromptElement(5, "可点击", "搜索", cx = 540, cy = 1200, clickable = true))
         assertTrue(line.startsWith("[5] 可点击 \"搜索\""))
