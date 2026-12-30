@@ -412,10 +412,33 @@ class AgentController(
                     )
                     return
                 }
-                pendingFeedback =
-                    "你上一条输出无法解析为动作（${parsed.reason}）。请根据用户原始目标重新判断是否需要操作手机；" +
-                    "只有用户明确要求打开某个具体应用时才能使用 open_app，并且 args.name 或 args.package 至少一个非空。" +
-                    "如果这是信息问答或解释请求，请直接使用 finish 回答，不要为了执行工具而虚构应用。"
+                if (secondaryUsable && parseFailures == 1) {
+                    updateLive { it.copy(phase = AgentPhase.REFLECTING, headline = "主模型输出异常，副模型正在诊断…") }
+                    val advice = withContext(Dispatchers.Default) {
+                        secondary.reflect(
+                            goal,
+                            recentSteps + "第 $step 步：主模型输出无法解析（${parsed.reason}）",
+                            snapshot.appLabel,
+                            snapshot.elements,
+                            isSelf = snapshot.isSelf,
+                        )
+                    }
+                    val err = secondary.consumeError()
+                    if (err != null) {
+                        secondaryBlocked = true
+                        secondaryUsable = false
+                        notice("副模型暂时不可用", "$err。本次任务将只使用主模型继续。", ok = false)
+                    }
+                    if (!advice.isNullOrBlank()) {
+                        pendingFeedback = "副模型诊断建议：$advice。请重新判断原始任务并输出合法 JSON。"
+                    }
+                }
+                if (pendingFeedback == null) {
+                    pendingFeedback =
+                        "你上一条输出无法解析为动作（${parsed.reason}）。请根据用户原始目标重新判断是否需要操作手机；" +
+                        "只有用户明确要求打开某个具体应用时才能使用 open_app，并且 args.name 或 args.package 至少一个非空。" +
+                        "如果这是信息问答或解释请求，请直接使用 finish 回答，不要为了执行工具而虚构应用。"
+                }
                 continue
             }
             parseFailures = 0
@@ -479,8 +502,19 @@ class AgentController(
                 var rejectedBySecondary = false
                 var rejectReason = ""
 
-                if (secondaryUsable) {
+                val shouldVerify = shouldVerifyFinish(
+                    summary = summary,
+                    appLabel = snapshot.appLabel,
+                    elements = snapshot.elements,
+                    visibleTexts = snapshot.visibleTexts,
+                    previousRejections = finishRejections,
+                )
+                if (secondaryUsable && shouldVerify) {
                     updateLive { it.copy(phase = AgentPhase.VERIFYING, headline = "副模型正在核验任务结果…", streaming = "") }
+                } else if (secondaryUsable) {
+                    Log.d(TAG, "secondary_verify_skipped step=$step reason=screen_evidence_matches_summary")
+                }
+                if (secondaryUsable && shouldVerify) {
                     val verification = withContext(Dispatchers.Default) {
                         secondary.verify(goal, summary, snapshot.appLabel, snapshot.elements)
                     }
@@ -633,7 +667,28 @@ class AgentController(
                     )
                     return
                 }
-                pendingFeedback = fb
+                if (secondaryUsable && invalidTargetStreak == 1) {
+                    updateLive { it.copy(phase = AgentPhase.REFLECTING, headline = "操作目标无效，副模型正在诊断…") }
+                    val advice = withContext(Dispatchers.Default) {
+                        secondary.reflect(
+                            goal,
+                            recentSteps + "第 $step 步：目标元素无效（$targetDescription；$available）",
+                            snapshot.appLabel,
+                            snapshot.elements,
+                            isSelf = snapshot.isSelf,
+                        )
+                    }
+                    val err = secondary.consumeError()
+                    if (err != null) {
+                        secondaryBlocked = true
+                        secondaryUsable = false
+                        notice("副模型暂时不可用", "$err。本次任务将只使用主模型继续。", ok = false)
+                    }
+                    if (!advice.isNullOrBlank()) {
+                        pendingFeedback = "$fb 副模型诊断建议：$advice"
+                    }
+                }
+                if (pendingFeedback == null || invalidTargetStreak > 1) pendingFeedback = fb
                 continue
             } else if (targetRequired) {
                 invalidTargetStreak = 0
