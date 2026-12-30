@@ -899,6 +899,22 @@ class AgentController(
         return full
     }
 
+    private fun previewThought(raw: String): String {
+        val match = Regex("\"thought\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.){0,1200})").find(raw)
+        if (match != null) {
+            return match.groupValues[1]
+                .replace("\\n", " ")
+                .replace("\\\"", "\"")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+                .take(260)
+        }
+        var text = raw.trimStart()
+        if (text.startsWith("{")) text = text.removePrefix("{").trimStart()
+        text = text.removePrefix("\"thought\"").trimStart().removePrefix(":").trimStart().trimStart('"')
+        return text.replace(Regex("\\s+"), " ").take(260)
+    }
+
     // ---------------------------------------------------------------------
     // Action execution
     // ---------------------------------------------------------------------
