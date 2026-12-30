@@ -80,6 +80,10 @@ internal fun ModelImportState.Paused.pausedLabel(): String {
     return "下载已暂停 · ${formatBytesShort(bytesCopied)} / ${formatBytesShort(totalBytes)}$pct"
 }
 
+/** Two-line paused detail so the file name never wraps after a dangling " · ". */
+internal fun ModelImportState.Paused.pausedDetail(): String =
+    "${pausedLabel()}\n文件：$fileName"
+
 /**
  * Model chooser shown when the user taps "选择模型 / 更换模型". Lists the common
  * GGUF options for the requested role and downloads them straight from the

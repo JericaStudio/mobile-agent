@@ -148,4 +148,85 @@ class AgentPromptsTest {
         assertEquals(6000, AgentPrompts.screenBudgetChars(16384, 100))
         assertTrue(AgentPrompts.screenBudgetChars(4096, 200) in 1000..6000)
     }
+
+    @Test
+    fun taskGoalIsIncludedInTaskMessageAndEveryObservation() {
+        val goal = "打开设置，查看 Android 版本"
+        val task = AgentPrompts.buildTaskMessage(goal)
+        assertTrue(task.contains("【用户任务】"))
+        assertTrue(task.contains(goal))
+
+        val observation = AgentPrompts.buildObservation(
+            appLabel = "设置",
+            packageName = "com.android.settings",
+            width = 1080,
+            height = 2400,
+            elements = sampleElements(3),
+            isSelf = false,
+            goal = goal,
+        )
+        assertTrue(observation.contains("【用户任务】$goal"))
+        assertTrue(observation.indexOf("【用户任务】") < observation.indexOf("【当前界面】"))
+    }
+
+    @Test
+    fun formatsElementAttributesAndStates() {
+        val line = AgentPrompts.formatElement(
+            PromptElement(
+                id = 7,
+                role = "文本",
+                text = "列表项",
+                cx = 10,
+                cy = 20,
+                clickable = true,
+                scrollable = true,
+                longClickable = true,
+                checkable = true,
+                checked = true,
+                selected = true,
+                focused = true,
+                enabled = false,
+            ),
+        )
+        assertTrue(line.contains("可点击"))
+        assertTrue(line.contains("可滚动"))
+        assertTrue(line.contains("可长按"))
+        assertTrue(line.contains("可勾选"))
+        assertTrue(line.contains("不可用"))
+        assertTrue(line.contains("已勾选"))
+        assertTrue(line.contains("已选中"))
+        assertTrue(line.contains("聚焦"))
+
+        val input = AgentPrompts.formatElement(
+            PromptElement(8, "输入框", "搜索", cx = 100, cy = 200, editable = true, focused = true, clickable = true),
+        )
+        assertTrue(input.contains("（输入中）"))
+        assertTrue(input.contains("[可点击，可输入]"))
+
+        val unchecked = AgentPrompts.formatElement(PromptElement(9, "复选框", "同意", checkable = true))
+        assertTrue(unchecked.contains("（未勾选）"))
+        assertTrue(unchecked.contains("[可勾选]"))
+
+        val scrollContainer = AgentPrompts.formatElement(PromptElement(10, "滚动区域", cx = 540, cy = 900, scrollable = true))
+        assertTrue(scrollContainer.contains("[可滚动]"))
+        assertTrue(AgentPrompts.formatElementCompact(PromptElement(11, "滚动区域", cx = 540, cy = 900, scrollable = true)).contains("可滚动"))
+    }
+
+    @Test
+    fun primaryReplyBudgetIsNoLongerCappedAt360Tokens() {
+        assertTrue(AgentPrompts.primaryReplyTokens(4096) >= 1024)
+        assertEquals(AgentPrompts.PRIMARY_MAX_NEW_TOKENS, AgentPrompts.primaryReplyTokens(4096))
+        assertEquals(AgentPrompts.PRIMARY_MAX_NEW_TOKENS, AgentPrompts.primaryReplyTokens(8192))
+        assertEquals(512, AgentPrompts.primaryReplyTokens(2048))
+        assertEquals(384, AgentPrompts.primaryReplyTokens(1024))
+    }
+
+    @Test
+    fun systemPromptRequestsDetailedChainOfThought() {
+        val prompt = AgentPrompts.buildSystemPrompt(listOf("设置", "相机"), 1080, 2400)
+        assertTrue(prompt.contains("思维链"))
+        assertTrue(prompt.contains("完整思考过程"))
+        assertTrue(prompt.contains("不要照抄"))
+        assertTrue(prompt.contains("[可滚动]"))
+    }
 }

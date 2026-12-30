@@ -15,15 +15,66 @@ data class PromptElement(
     val editable: Boolean = false,
     val scrollable: Boolean = false,
     val checkable: Boolean = false,
+    val longClickable: Boolean = false,
+    val enabled: Boolean = true,
+    val focused: Boolean = false,
+    val selected: Boolean = false,
+    val checked: Boolean = false,
 )
 
 object AgentPrompts {
+    /** Upper bound for one primary-model reply (long chain-of-thought + final answer). */
+    const val PRIMARY_MAX_NEW_TOKENS = 1536
+
+    /**
+     * Reply budget for the primary model at a given context size. The old fixed
+     * 360-token cap cut off longer thinking and final answers; this reserves
+     * enough room for reasoning while leaving the prompt room it needs.
+     */
+    fun primaryReplyTokens(contextSize: Int): Int = when {
+        contextSize >= 4096 -> PRIMARY_MAX_NEW_TOKENS
+        contextSize >= 3072 -> 1024
+        contextSize >= 2048 -> 512
+        else -> 384
+    }.coerceAtMost((contextSize - 384).coerceAtLeast(128))
+
     private fun String.oneLine(max: Int): String =
         replace(Regex("[\\r\\n\\t]+"), " ").replace(Regex(" {2,}"), " ").trim().let { if (it.length > max) it.take(max) + "…" else it }
 
     private fun String.inline(max: Int): String =
         replace("\"", "”").replace(Regex("[\\r\\n\\t]+"), " ").replace(Regex(" {2,}"), " ").trim()
             .let { if (it.length > max) it.take(max) + "…" else it }
+
+    private fun stateLabels(e: PromptElement): List<String> {
+        val out = LinkedHashSet<String>()
+        out.addAll(e.states)
+        if (!e.enabled && "不可用" !in out) out.add("不可用")
+        if (e.checkable && out.none { it == "已勾选" || it == "未勾选" }) {
+            out.add(if (e.checked) "已勾选" else "未勾选")
+        }
+        if (e.selected && "已选中" !in out) out.add("已选中")
+        if (e.focused && "输入中" !in out && "聚焦" !in out) {
+            out.add(if (e.editable) "输入中" else "聚焦")
+        }
+        return out.toList()
+    }
+
+    private fun attributeLabels(e: PromptElement): List<String> {
+        val out = ArrayList<String>(3)
+        if (e.clickable && e.role != "可点击" && e.role != "可长按") out.add("可点击")
+        if (e.editable) out.add("可输入")
+        if (e.scrollable) out.add("可滚动")
+        if (e.longClickable && e.role != "可长按") out.add("可长按")
+        if (e.checkable) out.add("可勾选")
+        return out
+    }
+
+    private fun appendStateAndAttrs(sb: StringBuilder, e: PromptElement) {
+        val states = stateLabels(e)
+        if (states.isNotEmpty()) sb.append("（").append(states.joinToString("，")).append("）")
+        val attrs = attributeLabels(e)
+        if (attrs.isNotEmpty()) sb.append('[').append(attrs.joinToString("，")).append(']')
+    }
 
     fun formatElement(e: PromptElement): String {
         val sb = StringBuilder("[${e.id}] ${e.role}")
@@ -35,7 +86,7 @@ object AgentPrompts {
         if (d.isNotEmpty() && (e.role == "密码输入框" || d != e.text.inline(60))) {
             sb.append(" desc=\"").append(d).append('"')
         }
-        if (e.states.isNotEmpty()) sb.append("（").append(e.states.joinToString("，")).append("）")
+        appendStateAndAttrs(sb, e)
         sb.append(" @(").append(e.cx).append(',').append(e.cy).append(')')
         return sb.toString()
     }
@@ -50,7 +101,7 @@ object AgentPrompts {
         if (d.isNotEmpty() && (e.role == "密码输入框" || d != e.text.inline(36))) {
             sb.append(" desc=\"").append(d).append('"')
         }
-        if (e.states.isNotEmpty()) sb.append("（").append(e.states.joinToString("，")).append("）")
+        appendStateAndAttrs(sb, e)
         return sb.toString()
     }
 
@@ -94,6 +145,12 @@ object AgentPrompts {
         return (tokens * 1.25f).toInt().coerceIn(600, 6000)
     }
 
+    fun buildTaskMessage(goal: String): String {
+        val cleanGoal = goal.trim().take(1000)
+        return "【用户任务】$cleanGoal\n" +
+            "请始终围绕上面这个用户目标推进；每一步先对照目标判断完成进度，再选择当前最合适的动作。如果目标已经完成或无法完成，用 finish 如实汇报。"
+    }
+
     fun buildSystemPrompt(installedApps: List<String>, width: Int, height: Int): String {
         val appsText = installedApps.distinct().take(80).joinToString("、").ifBlank { "（未读取到应用列表，可直接尝试应用名称）" }
         return """
@@ -102,13 +159,15 @@ object AgentPrompts {
 ## 输出格式
 每次只输出一个 JSON 对象，不要输出 Markdown 代码块或 JSON 以外的任何文字。格式：
 {"thought":"我的想法","action":"动作名","args":{...}}
-thought 用中文写你这一步的真实想法（40 字以内，根据当前画面写新的内容，不要照抄 "我的想法"）；action 必须是下面列出的动作之一；args 是该动作的参数对象，没有参数时写 {}。
+- thought：用中文写出你这一步的完整思考过程（思维链），建议 80～250 字。按“目标与进度 → 当前界面 → 下一步计划 → 风险检查”展开，可以分点；必须根据当前画面写新内容，不要照抄 "我的想法"，也不要省略思考过程。
+- action：必须是下面列出的动作之一。
+- args：该动作的参数对象，没有参数时写 {}。
 
 ## 可用动作
 - tap: 点击元素。args: {"id": 12}
 - long_press: 长按元素。args: {"id": 12}
 - type: 在输入框中填入文字（会替换原内容）。args: {"id": 8, "text": "要输入的文字", "submit": false}。submit=true 会尝试触发键盘的搜索/回车键。
-- swipe: 滑动屏幕。args: {"direction": "up|down|left|right", "distance": 0.45}。direction 是手指移动方向：想看下面的内容（列表向下滚动）用 up；想看上面的内容用 down。
+- swipe: 滑动屏幕。args: {"direction": "up|down|left|right", "distance": 0.45}。direction 是手指移动方向：想看下面的内容（列表向下滚动）用 up；想看上面的内容用 down。标有 [可滚动] 的区域可以滑动。
 - back / home / recents / notifications: 返回、回桌面、最近任务、通知栏。args 为 {}
 - wait: 等待页面或动画加载。args: {"ms": 1000}
 - open_app: 打开手机上的其他应用。args: {"name": "应用名"}，也可用 {"package": "包名"}
@@ -118,7 +177,7 @@ thought 用中文写你这一步的真实想法（40 字以内，根据当前画
 - finish: 任务完成或确认无法完成时结束，并向用户报告结果。args: {"summary": "给用户的最终答复"}
 
 ## 规则
-1. 只能使用【当前界面】列表中出现的元素编号 id，禁止编造 id。点击或输入前先确认编号对应的文字和位置。
+1. 只能使用【当前界面】列表中出现的元素编号 id，禁止编造 id。点击或输入前先确认编号对应的文字、属性和位置。
 2. 每次只做一个动作。系统会执行动作并返回最新界面，必须根据新界面判断下一步，不要假设操作已经成功。
 3. 用户要求输入的文字必须原样使用。搜索时先输入关键词，再点击“搜索”按钮或设置 submit=true。
 4. 如果当前界面是 Jerica 自己的界面，不要点击其中的元素，也不要用 open_app 打开 Jerica 自己。需要操作手机时，用 open_app 打开用户任务里的目标应用，args 的 name 写应用名称而不是包名；不需要操作手机时直接 finish 回答用户。
@@ -127,6 +186,7 @@ thought 用中文写你这一步的真实想法（40 字以内，根据当前画
 7. 遇到验证码、支付密码、人脸识别或需要用户个人选择时，用 ask_user 请用户接管。
 8. 回答一般知识或无需操作手机的问题时，直接 finish，把完整答案写在 summary 中。
 9. 使用中文思考和回复。finish 的 summary 要简洁、如实说明结果。
+10. 元素后的（状态）表示不可用、已勾选、未勾选、已选中、输入中或聚焦；[属性] 表示可点击、可输入、可滚动、可长按或可勾选。需要查看当前屏幕外的内容时，在 [可滚动] 区域上用 swipe 滑动，不要假设看不到的内容。
 
 ## 环境
 屏幕尺寸：${width}×${height} 像素（坐标原点在左上角，x 向右，y 向下）。
@@ -150,8 +210,12 @@ thought 用中文写你这一步的真实想法（40 字以内，根据当前画
         maxElements: Int? = null,
         truncated: Boolean = false,
         hideAppList: Boolean = false,
+        goal: String? = null,
     ): String {
         val sb = StringBuilder()
+        if (!goal.isNullOrBlank()) {
+            sb.append("【用户任务】").append(goal.oneLine(300)).append("\n")
+        }
         if (!feedback.isNullOrBlank()) {
             sb.append("【上一步结果】").append(feedback.oneLine(220)).append("\n")
         }
@@ -173,7 +237,7 @@ thought 用中文写你这一步的真实想法（40 字以内，根据当前画
             if (shown.isEmpty()) {
                 sb.append("界面元素：未发现可操作或可读元素。可以尝试 swipe、wait、back，或 open_app 打开目标应用。\n")
             } else {
-                sb.append("界面元素（格式：[编号] 类型 \"文字\" desc=\"描述\"（状态） @中心坐标）：\n")
+                sb.append("界面元素（格式：[编号] 类型 \"文字\" desc=\"描述\"（状态）[属性] @中心坐标）：\n")
                 shown.forEach { sb.append(formatElement(it)).append('\n') }
                 val omitted = if (shown.size < totalElements) totalElements - shown.size else 0
                 if (omitted > 0 || truncated) {

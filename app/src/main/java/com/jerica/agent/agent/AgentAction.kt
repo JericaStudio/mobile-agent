@@ -28,7 +28,10 @@ data class AgentAction(
     val args: JsonObject,
     val summary: String,
     val canonicalJson: String,
-)
+) {
+    /** Identity of the action without its reasoning text, used to detect repeats. */
+    val actionKey: String get() = type.wire + "|" + args.toString()
+}
 
 sealed interface ActionParseResult {
     data class Success(val action: AgentAction) : ActionParseResult
@@ -41,8 +44,11 @@ sealed interface ActionParseResult {
  * or put arguments at the top level; all of those are normalised here.
  */
 object ActionParser {
+    private const val MAX_THOUGHT_CHARS = 1200
+
     private val META_KEYS = setOf(
-        "thought", "thinking", "reason", "reasoning", "rationale", "analysis", "想法", "思考",
+        "thought", "thinking", "reason", "reasoning", "rationale", "analysis", "cot",
+        "chain_of_thought", "想法", "思考", "分析",
         "action", "tool", "action_type", "actionType", "tool_name", "name", "function", "tool_call",
         "args", "arguments", "parameters", "params",
     )
@@ -130,10 +136,14 @@ object ActionParser {
             return ActionParseResult.Failure("JSON 缺少 action 字段", raw.take(180))
         }
 
-        val thought = (root.rawString("thought", "thinking", "reason", "reasoning", "rationale", "analysis", "想法", "思考") ?: "")
-            .replace(Regex("\\s+"), " ")
-            .trim()
-            .take(300)
+        val thought = (root.rawString("thought", "thinking", "reason", "reasoning", "rationale", "analysis", "cot", "chain_of_thought", "想法", "思考", "分析") ?: "")
+            .replace("\r\n", "\n")
+            .replace('\r', '\n')
+            .lines()
+            .map { it.replace(Regex("[\\t ]+"), " ").trim() }
+            .filter { it.isNotEmpty() }
+            .joinToString("\n")
+            .take(MAX_THOUGHT_CHARS)
 
         val topExtras = buildJsonObject {
             root.forEach { (k, v) -> if (k !in META_KEYS) put(k, v) }

@@ -452,7 +452,7 @@ private fun ModelOnboardingStep(
         busyLabel = if (mirror) "正在下载…" else "正在导入…",
         pauseLabel = if (mirror) "暂停下载" else "取消导入",
         onPause = if (importing != null) ({ controller.models.cancelTransfer() }) else null,
-        pausedText = paused?.let { "${it.pausedLabel()} · ${it.fileName}" },
+        pausedText = paused?.pausedDetail(),
         onResume = if (paused != null && pausedOption != null) {
             ({ controller.models.startDownload(role, pausedOption) })
         } else null,
@@ -989,7 +989,7 @@ private fun LiveCard(live: AgentUiState) {
                         color = JericaColors.TextSoft,
                         fontSize = 12.5.sp,
                         lineHeight = 18.sp,
-                        maxLines = 3,
+                        maxLines = 5,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }

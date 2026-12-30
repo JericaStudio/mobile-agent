@@ -450,7 +450,7 @@ private fun ModelRoleCard(
                 Spacer(Modifier.height(6.dp))
             }
             Text(
-                text = "${paused.pausedLabel()} · ${paused.fileName}",
+                text = paused.pausedDetail(),
                 color = JericaColors.Accent,
                 fontSize = 12.sp,
                 lineHeight = 17.sp,

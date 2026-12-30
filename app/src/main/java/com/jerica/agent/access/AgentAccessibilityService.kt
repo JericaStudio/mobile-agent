@@ -42,6 +42,25 @@ class AgentAccessibilityService : AccessibilityService() {
 
         private const val MAX_VISITED_NODES = 4000
         private const val MAX_ELEMENTS = 100
+
+        private val SCROLL_ACTION_IDS = setOf(
+            AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_FORWARD.id,
+            AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_BACKWARD.id,
+            AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_UP.id,
+            AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN.id,
+            AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_LEFT.id,
+            AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_RIGHT.id,
+        )
+
+        /**
+         * Some list containers report isScrollable=false but expose scroll
+         * actions on the accessibility node, so check both.
+         */
+        private fun isScrollableNode(node: AccessibilityNodeInfo): Boolean {
+            if (node.isScrollable) return true
+            val actions = runCatching { node.actionList }.getOrNull() ?: return false
+            return actions.any { it.id in SCROLL_ACTION_IDS }
+        }
     }
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -110,16 +129,17 @@ class AgentAccessibilityService : AccessibilityService() {
     private class Builder(
         val node: AccessibilityNodeInfo,
         val bounds: Rect,
-        val editable: Boolean,
+        var editable: Boolean,
         val password: Boolean,
-        val clickable: Boolean,
-        val longClickable: Boolean,
-        val checkable: Boolean,
-        val enabled: Boolean,
-        val checked: Boolean,
-        val selected: Boolean,
-        val focused: Boolean,
+        var clickable: Boolean,
+        var longClickable: Boolean,
+        var checkable: Boolean,
+        var enabled: Boolean,
+        var checked: Boolean,
+        var selected: Boolean,
+        var focused: Boolean,
         val isPasswordField: Boolean,
+        var scrollable: Boolean = false,
     ) {
         val textParts = LinkedHashSet<String>()
         val descParts = LinkedHashSet<String>()
@@ -127,6 +147,21 @@ class AgentAccessibilityService : AccessibilityService() {
         fun addText(text: String, desc: String) {
             if (text.isNotEmpty() && textParts.size < 6) textParts.add(text)
             if (desc.isNotEmpty() && descParts.size < 4) descParts.add(desc)
+        }
+
+        /** Merges attributes from another node that shares the exact same bounds. */
+        fun mergeFrom(other: Builder) {
+            editable = editable || other.editable
+            clickable = clickable || other.clickable
+            longClickable = longClickable || other.longClickable
+            checkable = checkable || other.checkable
+            scrollable = scrollable || other.scrollable
+            enabled = enabled && other.enabled
+            selected = selected || other.selected
+            focused = focused || other.focused
+            if (other.checkable) checked = checked || other.checked
+            other.textParts.forEach { if (textParts.size < 6) textParts.add(it) }
+            other.descParts.forEach { if (descParts.size < 4) descParts.add(it) }
         }
 
         val cx: Int get() = bounds.centerX()
@@ -137,16 +172,17 @@ class AgentAccessibilityService : AccessibilityService() {
             checkable -> "复选框"
             clickable -> "可点击"
             longClickable -> "可长按"
+            scrollable -> "滚动区域"
             else -> "文本"
         }
 
         fun toPromptElement(id: Int, screenW: Int, screenH: Int): PromptElement {
             val role = role()
-            val states = ArrayList<String>(3)
+            val states = ArrayList<String>(4)
             if (!enabled) states.add("不可用")
             if (checkable) states.add(if (checked) "已勾选" else "未勾选")
-            if (selected && !checkable) states.add("已选中")
-            if (editable && focused) states.add("输入中")
+            if (selected) states.add("已选中")
+            if (focused) states.add(if (editable) "输入中" else "聚焦")
             val text = if (isPasswordField) "" else textParts.joinToString(" ").take(100)
             val desc = descParts.joinToString(" ").take(80)
             return PromptElement(
@@ -159,8 +195,13 @@ class AgentAccessibilityService : AccessibilityService() {
                 cy = cy.coerceIn(0, (screenH - 1).coerceAtLeast(0)),
                 clickable = clickable,
                 editable = editable,
-                scrollable = false,
+                scrollable = scrollable,
                 checkable = checkable,
+                longClickable = longClickable,
+                enabled = enabled,
+                focused = focused,
+                selected = selected,
+                checked = checked,
             )
         }
     }
@@ -229,7 +270,7 @@ class AgentAccessibilityService : AccessibilityService() {
             if (bounds.width() <= 1 || bounds.height() <= 1) return
             if (!Rect.intersects(screenRect, bounds)) return
 
-            val scrollable = node.isScrollable
+            val scrollable = isScrollableNode(node)
             if (scrollable) hasScrollable = true
             val editable = node.isEditable
             val clickable = node.isClickable
@@ -257,6 +298,7 @@ class AgentAccessibilityService : AccessibilityService() {
                     selected = node.isSelected,
                     focused = node.isFocused,
                     isPasswordField = editable && node.isPassword,
+                    scrollable = scrollable,
                 )
                 builder.addText(rawText, rawDesc)
                 builders.add(builder)
@@ -280,9 +322,11 @@ class AgentAccessibilityService : AccessibilityService() {
                     enabled = node.isEnabled,
                     checked = false,
                     selected = node.isSelected,
-                    focused = false,
+                    focused = node.isFocused,
                     isPasswordField = false,
+                    scrollable = scrollable,
                 ).also { builders.add(it) }
+                if (scrollable) target.scrollable = true
                 target.addText(rawText, rawDesc)
                 val count = node.childCount
                 for (i in 0 until count) {
@@ -290,6 +334,31 @@ class AgentAccessibilityService : AccessibilityService() {
                     walk(child, target, depth + 1)
                 }
                 return
+            }
+
+            // Unlabeled scroll container (RecyclerView / ScrollView / WebView): keep it as
+            // its own element so the model can see that the region scrolls and where it is.
+            if (scrollable) {
+                if (activeTarget == null) {
+                    val container = Builder(
+                        node = node,
+                        bounds = Rect(bounds),
+                        editable = false,
+                        password = node.isPassword,
+                        clickable = false,
+                        longClickable = false,
+                        checkable = false,
+                        enabled = node.isEnabled,
+                        checked = false,
+                        selected = node.isSelected,
+                        focused = node.isFocused,
+                        isPasswordField = false,
+                        scrollable = true,
+                    )
+                    builders.add(container)
+                } else {
+                    activeTarget.scrollable = true
+                }
             }
 
             val count = node.childCount
@@ -301,9 +370,11 @@ class AgentAccessibilityService : AccessibilityService() {
 
         walk(root, null, 0)
 
-        // Remove exact duplicate bounds groups, preferring inputs and richer text.
+        // Merge nodes that share the exact same bounds instead of dropping their
+        // attributes: a scrollable parent and its clickable child often overlap.
         fun richness(b: Builder): Int =
             (if (b.editable) 1000 else 0) + (if (b.checkable) 400 else 0) +
+                (if (b.scrollable) 80 else 0) +
                 (b.textParts.joinToString(" ").length + b.descParts.joinToString(" ").length).coerceAtMost(300) +
                 (if (b.clickable) 20 else 0)
 
@@ -311,12 +382,20 @@ class AgentAccessibilityService : AccessibilityService() {
         for (b in builders) {
             val key = "${b.bounds.left},${b.bounds.top},${b.bounds.right},${b.bounds.bottom}"
             val existing = grouped[key]
-            if (existing == null || richness(b) > richness(existing)) grouped[key] = b
+            when {
+                existing == null -> grouped[key] = b
+                richness(b) > richness(existing) -> {
+                    b.mergeFrom(existing)
+                    grouped[key] = b
+                }
+                else -> existing.mergeFrom(b)
+            }
         }
-        // An unlabeled clickable container wrapping a labeled child at the same center adds no information.
+        // An unlabeled clickable container wrapping a labeled child at the same center adds no information,
+        // unless it carries scroll/long-press capabilities the child does not expose.
         val withoutRedundantParents = grouped.values.filter { b ->
             val noLabel = b.textParts.isEmpty() && b.descParts.isEmpty() && !b.editable && !b.checkable
-            if (!noLabel) return@filter true
+            if (!noLabel || b.scrollable || b.longClickable) return@filter true
             grouped.values.none { other ->
                 other !== b && (other.textParts.isNotEmpty() || other.descParts.isNotEmpty()) &&
                     kotlin.math.abs(other.cx - b.cx) <= 8 && kotlin.math.abs(other.cy - b.cy) <= 8 &&

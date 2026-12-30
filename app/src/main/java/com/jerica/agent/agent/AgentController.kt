@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.SystemClock
+import android.util.Log
 import com.jerica.agent.MainActivity
 import com.jerica.agent.access.AgentAccessibilityService
 import com.jerica.agent.access.OverlayHost
@@ -265,6 +266,10 @@ class AgentController(
                 AgentPrompts.buildSystemPrompt(installed, dm.widthPixels.coerceAtLeast(1), dm.heightPixels.coerceAtLeast(1)),
             ),
         )
+        // The very first user turn carries the actual task goal. It sits right
+        // after the system prompt so the KV-cache prefix stays stable while
+        // every later observation can refer back to the task.
+        conversation.add(ChatMessage("user", AgentPrompts.buildTaskMessage(goal)))
 
         var step = 0
         var parseFailures = 0
@@ -356,9 +361,18 @@ class AgentController(
                 extraNote = obsSystemNote,
                 totalElements = snapshot.elements.size,
                 truncated = snapshot.truncated || elementsForPrompt.size < snapshot.elements.size,
+                goal = goal,
             )
             pendingFeedback = null
             conversation.add(ChatMessage("user", observation))
+            // Only log non-sensitive counters so prompt regressions are visible in logcat.
+            val attrTagCount = Regex("\\[(?:可点击|可输入|可滚动|可长按|可勾选)").findAll(observation).count()
+            val scrollRegionCount = observation.lines().count { it.contains("滚动区域") }
+            Log.d(
+                TAG,
+                "observation chars=${observation.length} elements=${elementsForPrompt.size} " +
+                    "goalIncluded=${observation.contains("【用户任务】")} attrTags=$attrTagCount scrollRegions=$scrollRegionCount",
+            )
 
             // --- 4. Primary model decides the next action -------------------
             updateLive { it.copy(phase = AgentPhase.THINKING, headline = "主模型正在思考下一步…", streaming = "") }
@@ -367,7 +381,7 @@ class AgentController(
             val parsed = ActionParser.parse(raw)
             if (parsed is ActionParseResult.Failure) {
                 parseFailures++
-                conversation.add(ChatMessage("assistant", raw.trim().take(500)))
+                conversation.add(ChatMessage("assistant", raw.trim().take(1200)))
                 timeline.add(
                     TimelineItem(
                         kind = TimelineKind.NOTICE,
@@ -392,6 +406,11 @@ class AgentController(
             }
             parseFailures = 0
             val action = (parsed as ActionParseResult.Success).action
+            Log.d(
+                TAG,
+                "step=$step action=${action.type.wire} thoughtChars=${action.thought.length} " +
+                    "thoughtLines=${action.thought.count { it == '\n' } + 1}",
+            )
             val args = action.args
 
             // --- 5. ask_user: pause until the human replies ------------------
@@ -514,7 +533,7 @@ class AgentController(
             // Small local models sometimes repeat a failed call verbatim. Executing
             // it again cannot change the screen, so intercept it and make the
             // failure explicit instead of burning the remaining step budget.
-            if (lastActionKey != null && action.canonicalJson == lastActionKey) {
+            if (lastActionKey != null && action.actionKey == lastActionKey) {
                 conversation.add(ChatMessage("assistant", action.canonicalJson))
                 timeline.add(
                     TimelineItem(
@@ -678,8 +697,8 @@ class AgentController(
                 lastActionKey = null
             } else {
                 unchangedStreak++
-                val repeated = action.canonicalJson == lastActionKey
-                lastActionKey = action.canonicalJson
+                val repeated = action.actionKey == lastActionKey
+                lastActionKey = action.actionKey
                 if (repeated) {
                     pendingFeedback = "${pendingFeedback ?: result.message}（你重复了与上一步相同的动作，界面没有变化，请换一种做法）"
                 }
@@ -729,13 +748,20 @@ class AgentController(
 
     private suspend fun generatePrimary(history: List<ChatMessage>): String {
         val engine = models.primary
-        val messages = fitConversationForPrimary(history, engine)
+        val nCtx = engine.contextSize()
+        val replyTokens = AgentPrompts.primaryReplyTokens(nCtx)
+        val messages = fitConversationForPrimary(history, engine, nCtx, replyTokens)
+        Log.d(
+            TAG,
+            "primary prompt nCtx=$nCtx replyTokens=$replyTokens " +
+                "messages=${messages.size} promptChars=${messages.sumOf { it.content.length }}",
+        )
         val buffer = StringBuilder()
         var lastEmit = 0L
         val result = engine.generate(
             messages = messages,
             config = GenerationConfig(
-                maxTokens = PRIMARY_MAX_TOKENS,
+                maxTokens = replyTokens,
                 temperature = 0.3f,
                 topP = 0.9f,
                 topK = 40,
@@ -764,9 +790,13 @@ class AgentController(
      * the oldest turns and finally trims the newest observation from the tail
      * when the context window is small.
      */
-    private suspend fun fitConversationForPrimary(full: List<ChatMessage>, engine: LlamaEngine): List<ChatMessage> {
-        val nCtx = engine.contextSize()
-        val limit = nCtx - PRIMARY_MAX_TOKENS
+    private suspend fun fitConversationForPrimary(
+        full: List<ChatMessage>,
+        engine: LlamaEngine,
+        nCtx: Int,
+        replyTokens: Int,
+    ): List<ChatMessage> {
+        val limit = (nCtx - replyTokens).coerceAtLeast(256)
         val current = full.toMutableList()
         suspend fun tokens(list: List<ChatMessage>): Int = engine.promptTokenCount(list)
         if (tokens(current) <= limit) return current
@@ -809,7 +839,7 @@ class AgentController(
         val finalTokens = tokens(current)
         if (finalTokens > limit) {
             throw ModelException(
-                "主模型上下文空间不足：提示词约 $finalTokens tokens，上下文上限 $nCtx（还需为回复预留 $PRIMARY_MAX_TOKENS）。" +
+                "主模型上下文空间不足：提示词约 $finalTokens tokens，上下文上限 $nCtx（还需为回复预留 $replyTokens）。" +
                     "请在设置中把主模型上下文提高到 4096 或更高。",
             )
         }
@@ -817,19 +847,19 @@ class AgentController(
     }
 
     private fun previewThought(raw: String): String {
-        val match = Regex("\"thought\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.){0,400})").find(raw)
+        val match = Regex("\"thought\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.){0,1200})").find(raw)
         if (match != null) {
             return match.groupValues[1]
                 .replace("\\n", " ")
                 .replace("\\\"", "\"")
                 .replace(Regex("\\s+"), " ")
                 .trim()
-                .take(160)
+                .take(260)
         }
         var text = raw.trimStart()
         if (text.startsWith("{")) text = text.removePrefix("{").trimStart()
         text = text.removePrefix("\"thought\"").trimStart().removePrefix(":").trimStart().trimStart('"')
-        return text.replace(Regex("\\s+"), " ").take(160)
+        return text.replace(Regex("\\s+"), " ").take(260)
     }
 
     // ---------------------------------------------------------------------
@@ -1060,7 +1090,7 @@ class AgentController(
     }
 
     private companion object {
-        const val PRIMARY_MAX_TOKENS = 360
+        const val TAG = "JericaAgent"
         const val DISTILL_THRESHOLD = 20
         const val MAX_FINISH_REJECTIONS = 2
         const val STABLE_MAX_WAIT_MS = 2600L

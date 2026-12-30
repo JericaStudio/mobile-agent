@@ -147,4 +147,20 @@ class ActionParserTest {
         failure("""{"foo":"bar"}""")
         assertFalse(ActionParser.parse("""{"foo":"bar"}""") is ActionParseResult.Success)
     }
+
+    @Test
+    fun keepsLongChainOfThoughtWithNewlinesAndIgnoresItForActionIdentity() {
+        val thought = "第一步：目标是打开设置并查看版本。\n第二步：当前在桌面，需要先打开设置应用。\n" + "继续分析界面和下一步计划。".repeat(30)
+        val escaped = thought.replace("\n", "\\n")
+        val action = success("""{"thought":"$escaped","action":"open_app","args":{"name":"设置"}}""")
+        assertTrue(action.thought.contains("\n"))
+        assertTrue(action.thought.length > 300)
+        assertTrue(action.thought.length <= 1200)
+        assertTrue(action.canonicalJson.contains("第一步"))
+        assertEquals("open_app|{\"name\":\"设置\"}", action.actionKey)
+
+        val sameActionDifferentThought = success("""{"thought":"这次换一段新的思考","action":"open_app","args":{"name":"设置"}}""")
+        assertEquals(action.actionKey, sameActionDifferentThought.actionKey)
+        assertFalse(action.canonicalJson == sameActionDifferentThought.canonicalJson)
+    }
 }

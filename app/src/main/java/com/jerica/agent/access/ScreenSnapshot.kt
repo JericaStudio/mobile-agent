@@ -20,10 +20,14 @@ data class ScreenSnapshot(
     val truncated: Boolean,
 ) {
     fun signature(): String = buildString {
-        append(packageName).append('|')
+        append(packageName).append("|scroll=").append(hasScrollable).append('|')
         for (e in elements.take(60)) {
             append(e.id).append(':').append(e.role).append(':').append(e.text.take(24))
-                .append(':').append(e.states.joinToString(",")).append(';')
+                .append(':').append(e.states.joinToString(","))
+                .append(':').append(if (e.scrollable) "s" else "")
+                .append(':').append(if (e.checked) "c" else "")
+                .append(':').append(if (e.selected) "x" else "")
+                .append(';')
         }
         for (t in visibleTexts.take(40)) {
             append('~').append(t.take(28))
