@@ -107,6 +107,16 @@ class ActionParserTest {
     }
 
     @Test
+    fun invalidOpenAppIncludesRawOutputForDiagnostics() {
+        val raw = """{"thought":"查看系统信息","action":"open_app","args":{}}"""
+        val result = ActionParser.parse(raw)
+        assertTrue(result is ActionParseResult.Failure)
+        val failure = result as ActionParseResult.Failure
+        assertTrue(failure.reason.contains("需要 name"))
+        assertEquals(raw, failure.rawSnippet)
+    }
+
+    @Test
     fun askUserAndFinish() {
         val ask = success("""{"thought":"需要用户确认","action":"ask_user","args":{"question":"要用哪个账号？"}}""")
         assertEquals(ActionType.ASK_USER, ask.type)
