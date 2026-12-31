@@ -16,7 +16,6 @@ object LlamaNative {
         nCtx: Int,
         nThreads: Int,
         nBatch: Int,
-        nGpuLayers: Int,
         useMmap: Boolean,
         useMlock: Boolean,
     ): Long
