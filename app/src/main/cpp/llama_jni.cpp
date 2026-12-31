@@ -292,8 +292,9 @@ Java_com_jerica_agent_model_LlamaNative_nativeLoadModel(
     ctx_params.n_batch = static_cast<uint32_t>(session->n_batch);
     ctx_params.n_ubatch = static_cast<uint32_t>(session->n_batch);
     ctx_params.n_seq_max = 1;
+    // Use a modestly wider CPU pool for prompt prefill while keeping token decode responsive.
     ctx_params.n_threads = session->n_threads;
-    ctx_params.n_threads_batch = session->n_threads;
+    ctx_params.n_threads_batch = std::min(session->n_threads + 2, 8);
     ctx_params.no_perf = true;
     ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
     ctx_params.abort_callback = session_abort_callback;
