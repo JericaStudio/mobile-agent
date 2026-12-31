@@ -540,7 +540,22 @@ Java_com_jerica_agent_model_LlamaNative_nativeGenerate(
             batch.seq_id[j][0] = 0;
             batch.logits[j] = (idx + 1 == tokens.size()) ? 1 : 0;
         }
-        const int rc = llama_decode(session->ctx, batch);
+        int rc = 0;
+        try {
+            rc = llama_decode(session->ctx, batch);
+        } catch (const std::exception & e) {
+            LOGE("nativeGenerate: backend exception during prompt decode: %s", e.what());
+            llama_batch_free(batch);
+            llama_memory_clear(mem, true);
+            throw_illegal_state(env, std::string("提示词计算时 GPU/后端异常：") + e.what());
+            return nullptr;
+        } catch (...) {
+            LOGE("nativeGenerate: unknown backend exception during prompt decode");
+            llama_batch_free(batch);
+            llama_memory_clear(mem, true);
+            throw_illegal_state(env, "提示词计算时发生未知 GPU/后端异常");
+            return nullptr;
+        }
         if (rc != 0) {
             LOGE("llama_decode failed during prompt processing (rc=%d, offset=%zu)", rc, offset);
             prompt_ok = false;
@@ -636,7 +651,28 @@ Java_com_jerica_agent_model_LlamaNative_nativeGenerate(
 
         if (i + 1 >= max_new) break;
         llama_batch next = llama_batch_get_one(&id, 1);
-        const int rc = llama_decode(session->ctx, next);
+        int rc = 0;
+        try {
+            rc = llama_decode(session->ctx, next);
+        } catch (const std::exception & e) {
+            LOGE("nativeGenerate: backend exception during token decode: %s", e.what());
+            if (chain != nullptr) llama_sampler_free(chain);
+            if (callback_cls != nullptr) env->DeleteLocalRef(callback_cls);
+            llama_memory_clear(mem, true);
+            session->cached_prompt.clear();
+            session->cancel.store(false, std::memory_order_relaxed);
+            throw_illegal_state(env, std::string("生成 Token 时 GPU/后端异常：") + e.what());
+            return nullptr;
+        } catch (...) {
+            LOGE("nativeGenerate: unknown backend exception during token decode");
+            if (chain != nullptr) llama_sampler_free(chain);
+            if (callback_cls != nullptr) env->DeleteLocalRef(callback_cls);
+            llama_memory_clear(mem, true);
+            session->cached_prompt.clear();
+            session->cancel.store(false, std::memory_order_relaxed);
+            throw_illegal_state(env, "生成 Token 时发生未知 GPU/后端异常");
+            return nullptr;
+        }
         if (rc != 0) {
             LOGW("llama_decode failed during generation (rc=%d)", rc);
             break;
@@ -968,9 +1004,24 @@ Java_com_jerica_agent_model_VisionNative_nativeGenerate(
 
     llama_memory_clear(llama_get_memory(session->ctx), true);
     llama_pos n_past = 0;
-    const int32_t eval_rc = mtmd_helper_eval_chunks(
-            session->mtmd, session->ctx, chunks, 0, 0,
-            session->n_batch, true, &n_past);
+    int32_t eval_rc = 0;
+    try {
+        eval_rc = mtmd_helper_eval_chunks(
+                session->mtmd, session->ctx, chunks, 0, 0,
+                session->n_batch, true, &n_past);
+    } catch (const std::exception & e) {
+        LOGE("VisionNative.nativeGenerate: backend exception during image prefill: %s", e.what());
+        mtmd_input_chunks_free(chunks);
+        llama_memory_clear(llama_get_memory(session->ctx), true);
+        throw_illegal_state(env, std::string("视觉图像预填充时 GPU/后端异常：") + e.what());
+        return nullptr;
+    } catch (...) {
+        LOGE("VisionNative.nativeGenerate: unknown backend exception during image prefill");
+        mtmd_input_chunks_free(chunks);
+        llama_memory_clear(llama_get_memory(session->ctx), true);
+        throw_illegal_state(env, "视觉图像预填充时发生未知 GPU/后端异常");
+        return nullptr;
+    }
     const auto prefill_done = std::chrono::steady_clock::now();
     const size_t prompt_tokens = mtmd_helper_get_n_tokens(chunks);
     mtmd_input_chunks_free(chunks);
@@ -1055,7 +1106,27 @@ Java_com_jerica_agent_model_VisionNative_nativeGenerate(
         if (i + 1 >= remaining) break;
 
         llama_batch next = llama_batch_get_one(const_cast<llama_token *>(&token), 1);
-        if (llama_decode(session->ctx, next) != 0) {
+        int decode_rc = 0;
+        try {
+            decode_rc = llama_decode(session->ctx, next);
+        } catch (const std::exception & e) {
+            LOGE("VisionNative.nativeGenerate: backend exception during token decode: %s", e.what());
+            if (sampler != nullptr) llama_sampler_free(sampler);
+            if (callback_cls != nullptr) env->DeleteLocalRef(callback_cls);
+            llama_memory_clear(llama_get_memory(session->ctx), true);
+            session->cancel.store(false, std::memory_order_relaxed);
+            throw_illegal_state(env, std::string("视觉生成 Token 时 GPU/后端异常：") + e.what());
+            return nullptr;
+        } catch (...) {
+            LOGE("VisionNative.nativeGenerate: unknown backend exception during token decode");
+            if (sampler != nullptr) llama_sampler_free(sampler);
+            if (callback_cls != nullptr) env->DeleteLocalRef(callback_cls);
+            llama_memory_clear(llama_get_memory(session->ctx), true);
+            session->cancel.store(false, std::memory_order_relaxed);
+            throw_illegal_state(env, "视觉生成 Token 时发生未知 GPU/后端异常");
+            return nullptr;
+        }
+        if (decode_rc != 0) {
             LOGE("llama_decode failed during vision generation");
             break;
         }
