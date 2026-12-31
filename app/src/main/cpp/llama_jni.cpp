@@ -237,7 +237,7 @@ Java_com_jerica_agent_model_LlamaNative_nativeBackendInit(JNIEnv *, jobject) {
     } catch (const std::exception & e) {
         g_backend_initialized.store(false, std::memory_order_release);
         LOGE("nativeBackendInit: backend exception: %s", e.what());
-        // Keep the app alive; nativeGpuAvailable() will select the CPU path.
+        // Keep the app alive; the CPU path remains available.
     } catch (...) {
         g_backend_initialized.store(false, std::memory_order_release);
         LOGE("nativeBackendInit: unknown backend exception; CPU path will be used");
@@ -776,13 +776,13 @@ Java_com_jerica_agent_model_VisionNative_nativeLoad(
     session->n_batch = std::max(32, std::min(static_cast<int>(n_batch), static_cast<int>(n_ctx)));
 
     llama_model_params model_params = llama_model_default_params();
-    model_params.n_gpu_layers = std::max(-1, static_cast<int>(n_gpu_layers));
+    model_params.n_gpu_layers = 0;
     model_params.load_mode = LLAMA_LOAD_MODE_MMAP;
     model_params.check_tensors = false;
 
-    LOGI("Loading vision model %s (n_ctx=%d, threads=%d, batch=%d, gpu_layers=%d)",
+    LOGI("Loading vision model %s (n_ctx=%d, threads=%d, batch=%d, gpu_layers=0)",
          model_path.c_str(), static_cast<int>(n_ctx), session->n_threads,
-         session->n_batch, model_params.n_gpu_layers);
+         session->n_batch);
     try {
         session->model = llama_model_load_from_file(model_path.c_str(), model_params);
     } catch (const std::exception & e) {
@@ -862,8 +862,8 @@ Java_com_jerica_agent_model_VisionNative_nativeLoad(
         return 0;
     }
 
-    LOGI("Vision model ready (n_ctx=%u, vision=1, gpu_layers=%d)",
-         llama_n_ctx(session->ctx), model_params.n_gpu_layers);
+    LOGI("Vision model ready (n_ctx=%u, vision=1, backend=CPU)",
+         llama_n_ctx(session->ctx));
     return reinterpret_cast<jlong>(session.release());
 }
 
