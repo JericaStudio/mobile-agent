@@ -207,7 +207,7 @@ class LlamaEngine(
                 val configChanged = file == null ||
                     loadedPath != file.absolutePath ||
                     loadedContext != s.contextFor(role) ||
-                    loadedThreads != autoThreads(s.threads) ||
+                    loadedThreads != autoThreads(s.threads)
                 if (configChanged) {
                     freeHandleLocked()
                 }
