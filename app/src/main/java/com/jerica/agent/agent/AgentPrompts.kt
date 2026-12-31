@@ -308,21 +308,21 @@ object AgentPrompts {
                     }
                     sb.append("禁止 tap、long_press、type 和 tap_xy，不得猜测元素编号或坐标；")
                     if (hasScrollable) sb.append("当前明确存在可滚动区域，可以 swipe；")
-                    sb.append("先 wait 一次重新观察；仍没有带坐标的控件时，使用 ask_user 请求用户接管，或 finish 如实说明限制。\\n")
+                    sb.append("先 wait 一次重新观察；仍没有带坐标的控件时，使用 ask_user 请求用户接管，或 finish 如实说明限制。\n")
                 } else {
-                    sb.append("界面元素：未发现可操作或可读元素。禁止 tap、long_press、type 和 tap_xy，不得猜测元素编号或坐标；只有明确显示可滚动区域时才可 swipe。可以先 wait 重新观察；仍无信息时应 ask_user 请求用户接管，或 finish 如实说明无法读取页面。\\n")
+                    sb.append("界面元素：未发现可操作或可读元素。禁止 tap、long_press、type 和 tap_xy，不得猜测元素编号或坐标；只有明确显示可滚动区域时才可 swipe。可以先 wait 重新观察；仍无信息时应 ask_user 请求用户接管，或 finish 如实说明无法读取页面。\n")
                 }
             } else {
-                sb.append("界面元素（格式：[编号] 类型 \\"文字\\" desc=\\"描述\\"（状态）[属性] @中心坐标）：\\n")
-                shown.forEach { sb.append(formatElement(it)).append('\\n') }
+                sb.append("界面元素（格式：[编号] 类型 \\"文字\\" desc=\\"描述\\"（状态）[属性] @中心坐标）：\n")
+                shown.forEach { sb.append(formatElement(it)).append('\n') }
                 val omitted = if (shown.size < totalElements) totalElements - shown.size else 0
                 if (omitted > 0 || truncated) {
-                    sb.append("（当前界面共 ").append(totalElements).append(" 个元素，以上展示 ").append(shown.size).append(" 个）\\n")
+                    sb.append("（当前界面共 ").append(totalElements).append(" 个元素，以上展示 ").append(shown.size).append(" 个）\n")
                 }
                 if (visualMode && visibleTexts.isNotEmpty()) {
                     sb.append("视觉识别文字：")
                         .append(visibleTexts.take(12).joinToString("、") { it.take(48) })
-                        .append('\\n')
+                        .append('\n')
                 }
             }
         }
