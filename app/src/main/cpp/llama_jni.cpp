@@ -5,8 +5,6 @@
 #include <jni.h>
 #include <android/log.h>
 
-#include <dlfcn.h>
-#include <sstream>
 
 #include <algorithm>
 #include <atomic>
@@ -246,36 +244,7 @@ Java_com_jerica_agent_model_LlamaNative_nativeBackendInit(JNIEnv *, jobject) {
     }
 }
 
-JNIEXPORT jboolean JNICALL
-Java_com_jerica_agent_model_LlamaNative_nativeGpuAvailable(JNIEnv *, jobject) {
-    if (!g_backend_initialized.load(std::memory_order_acquire)) {
-        LOGW("llama backend is not initialised; GPU inference is disabled");
-        return JNI_FALSE;
-    }
-    try {
-        const size_t count = ggml_backend_dev_count();
-        for (size_t i = 0; i < count; ++i) {
-            ggml_backend_dev_t dev = ggml_backend_dev_get(i);
-            if (dev == nullptr) continue;
-            const auto type = ggml_backend_dev_type(dev);
-            // Adreno is an integrated SoC GPU; backends may classify it as IGPU.
-            if (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
-                LOGI("GPU backend device available: %s type=%d description=%s",
-                     ggml_backend_dev_name(dev),
-                     static_cast<int>(type),
-                     ggml_backend_dev_description(dev));
-                return JNI_TRUE;
-            }
-        }
-    } catch (const std::exception & e) {
-        LOGE("nativeGpuAvailable: backend enumeration failed: %s; using CPU", e.what());
-    } catch (...) {
-        LOGE("nativeGpuAvailable: unknown backend enumeration failure; using CPU");
-    }
-    LOGW("No usable GPU backend device registered; CPU inference will be used");
-    return JNI_FALSE;
-}
-
+/* GPU backends are intentionally disabled; CPU is the only runtime backend. */
 JNIEXPORT jlong JNICALL
 Java_com_jerica_agent_model_LlamaNative_nativeLoadModel(
         JNIEnv * env,
@@ -294,15 +263,15 @@ Java_com_jerica_agent_model_LlamaNative_nativeLoadModel(
     session->n_batch = std::max(32, std::min(static_cast<int>(n_batch), session->n_ctx));
 
     llama_model_params model_params = llama_model_default_params();
-    model_params.n_gpu_layers = std::max(-1, static_cast<int>(n_gpu_layers));
+    model_params.n_gpu_layers = 0;
     model_params.load_mode = use_mmap == JNI_TRUE
             ? (use_mlock == JNI_TRUE ? LLAMA_LOAD_MODE_MMAP_MLOCK : LLAMA_LOAD_MODE_MMAP)
             : (use_mlock == JNI_TRUE ? LLAMA_LOAD_MODE_MLOCK : LLAMA_LOAD_MODE_NONE);
     model_params.check_tensors = false;
 
-    LOGI("Loading model %s (n_ctx=%d, threads=%d, batch=%d, gpu_layers=%d, mmap=%d)",
+    LOGI("Loading model %s (n_ctx=%d, threads=%d, batch=%d, gpu_layers=0, mmap=%d)",
          path.c_str(), session->n_ctx, session->n_threads, session->n_batch,
-         model_params.n_gpu_layers, use_mmap ? 1 : 0);
+         use_mmap ? 1 : 0);
     try {
         session->model = llama_model_load_from_file(path.c_str(), model_params);
     } catch (const std::exception & e) {
@@ -759,110 +728,6 @@ Java_com_jerica_agent_model_LlamaNative_nativeGenerate(
 }
 
 
-JNIEXPORT jstring JNICALL
-Java_com_jerica_agent_model_LlamaNative_nativeOpenClProbe(JNIEnv * env, jobject) {
-    constexpr const char * library_path = "/system_ext/lib64/libOpenCL_system.so";
-    using cl_int = int32_t;
-    using cl_uint = uint32_t;
-    using cl_bitfield = uint64_t;
-    using cl_device_type = cl_bitfield;
-    using cl_platform_id = void *;
-    using cl_device_id = void *;
-    using get_platform_ids_fn = cl_int (*)(cl_uint, cl_platform_id *, cl_uint *);
-    using get_platform_info_fn = cl_int (*)(cl_platform_id, cl_uint, size_t, void *, size_t *);
-    using get_device_ids_fn = cl_int (*)(cl_platform_id, cl_device_type, cl_uint, cl_device_id *, cl_uint *);
-    using get_device_info_fn = cl_int (*)(cl_device_id, cl_uint, size_t, void *, size_t *);
-
-    std::ostringstream out;
-    out << "library=" << library_path << "\n";
-    dlerror();
-    void * handle = dlopen(library_path, RTLD_NOW | RTLD_LOCAL);
-    if (handle == nullptr) {
-        const char * error = dlerror();
-        out << "dlopen=FAILED\n";
-        out << "dlerror=" << (error != nullptr ? error : "unknown") << "\n";
-        LOGE("OpenCL probe dlopen failed: %s", error != nullptr ? error : "unknown");
-        return utf8_to_jstring(env, out.str());
-    }
-
-    auto get_platform_ids = reinterpret_cast<get_platform_ids_fn>(dlsym(handle, "clGetPlatformIDs"));
-    auto get_platform_info = reinterpret_cast<get_platform_info_fn>(dlsym(handle, "clGetPlatformInfo"));
-    auto get_device_ids = reinterpret_cast<get_device_ids_fn>(dlsym(handle, "clGetDeviceIDs"));
-    auto get_device_info = reinterpret_cast<get_device_info_fn>(dlsym(handle, "clGetDeviceInfo"));
-    out << "dlopen=OK\n";
-    out << "symbol.clGetPlatformIDs=" << (get_platform_ids ? "OK" : "MISSING") << "\n";
-    out << "symbol.clGetPlatformInfo=" << (get_platform_info ? "OK" : "MISSING") << "\n";
-    out << "symbol.clGetDeviceIDs=" << (get_device_ids ? "OK" : "MISSING") << "\n";
-    out << "symbol.clGetDeviceInfo=" << (get_device_info ? "OK" : "MISSING") << "\n";
-
-    if (!get_platform_ids || !get_platform_info || !get_device_ids || !get_device_info) {
-        out << "probe=INCOMPLETE\n";
-        dlclose(handle);
-        return utf8_to_jstring(env, out.str());
-    }
-
-    constexpr cl_uint CL_PLATFORM_NAME = 0x0902;
-    constexpr cl_uint CL_PLATFORM_VENDOR = 0x0903;
-    constexpr cl_uint CL_DEVICE_NAME = 0x102B;
-    constexpr cl_uint CL_DEVICE_VENDOR = 0x102C;
-    constexpr cl_device_type CL_DEVICE_TYPE_ALL = 0xFFFFFFFFULL;
-    cl_uint platform_count = 0;
-    const cl_int platform_count_rc = get_platform_ids(0, nullptr, &platform_count);
-    out << "clGetPlatformIDs.count_rc=" << platform_count_rc << "\n";
-    out << "platform_count=" << platform_count << "\n";
-    if (platform_count_rc != 0 || platform_count == 0) {
-        out << "probe=" << (platform_count_rc == 0 ? "NO_PLATFORMS" : "PLATFORM_ENUMERATION_FAILED") << "\n";
-        dlclose(handle);
-        return utf8_to_jstring(env, out.str());
-    }
-
-    std::vector<cl_platform_id> platforms(platform_count);
-    const cl_int platforms_rc = get_platform_ids(platform_count, platforms.data(), nullptr);
-    out << "clGetPlatformIDs.list_rc=" << platforms_rc << "\n";
-    if (platforms_rc != 0) {
-        out << "probe=PLATFORM_LIST_FAILED\n";
-        dlclose(handle);
-        return utf8_to_jstring(env, out.str());
-    }
-
-    auto read_info = [](auto fn, auto object, cl_uint key) -> std::string {
-        size_t size = 0;
-        if (fn(object, key, 0, nullptr, &size) != 0 || size == 0 || size > 4096) return {};
-        std::vector<char> value(size + 1, '\0');
-        if (fn(object, key, size, value.data(), nullptr) != 0) return {};
-        return std::string(value.data());
-    };
-
-    cl_uint total_devices = 0;
-    for (cl_uint i = 0; i < platform_count; ++i) {
-        const std::string platform_name = read_info(get_platform_info, platforms[i], CL_PLATFORM_NAME);
-        const std::string platform_vendor = read_info(get_platform_info, platforms[i], CL_PLATFORM_VENDOR);
-        out << "platform[" << i << "].name=" << (platform_name.empty() ? "<unavailable>" : platform_name) << "\n";
-        out << "platform[" << i << "].vendor=" << (platform_vendor.empty() ? "<unavailable>" : platform_vendor) << "\n";
-        cl_uint device_count = 0;
-        const cl_int device_count_rc = get_device_ids(platforms[i], CL_DEVICE_TYPE_ALL, 0, nullptr, &device_count);
-        out << "platform[" << i << "].clGetDeviceIDs.count_rc=" << device_count_rc << "\n";
-        out << "platform[" << i << "].device_count=" << device_count << "\n";
-        if (device_count_rc != 0 || device_count == 0) continue;
-        std::vector<cl_device_id> devices(device_count);
-        const cl_int devices_rc = get_device_ids(platforms[i], CL_DEVICE_TYPE_ALL, device_count, devices.data(), nullptr);
-        out << "platform[" << i << "].clGetDeviceIDs.list_rc=" << devices_rc << "\n";
-        if (devices_rc != 0) continue;
-        for (cl_uint j = 0; j < device_count; ++j) {
-            ++total_devices;
-            const std::string device_name = read_info(get_device_info, devices[j], CL_DEVICE_NAME);
-            const std::string device_vendor = read_info(get_device_info, devices[j], CL_DEVICE_VENDOR);
-            out << "device[" << i << "][" << j << "].name=" << (device_name.empty() ? "<unavailable>" : device_name) << "\n";
-            out << "device[" << i << "][" << j << "].vendor=" << (device_vendor.empty() ? "<unavailable>" : device_vendor) << "\n";
-        }
-    }
-    out << "total_device_count=" << total_devices << "\n";
-    out << "probe=" << (total_devices > 0 ? "GPU_DEVICE_FOUND" : "NO_DEVICES") << "\n";
-    LOGI("OpenCL probe completed: platforms=%u devices=%u", platform_count, total_devices);
-    dlclose(handle);
-    return utf8_to_jstring(env, out.str());
-}
-
 } // extern "C"
 
 
@@ -967,7 +832,7 @@ Java_com_jerica_agent_model_VisionNative_nativeLoad(
     }
 
     mtmd_context_params mtmd_params = mtmd_context_params_default();
-    mtmd_params.use_gpu = n_gpu_layers != 0;
+    mtmd_params.use_gpu = false;
     mtmd_params.n_threads = session->n_threads;
     mtmd_params.print_timings = true;
     try {
