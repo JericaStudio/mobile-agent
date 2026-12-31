@@ -302,6 +302,7 @@ class AgentController(
         var step = 0
         var parseFailures = 0
         var invalidTargetStreak = 0
+        var lastInvalidTargetActionKey: String? = null
         var finishRejections = 0
         var unchangedStreak = 0
         var reflectUsed = false
@@ -428,6 +429,8 @@ class AgentController(
                 height = snapshot.height,
                 elements = elementsForPrompt,
                 isSelf = snapshot.isSelf,
+                visualMode = snapshot.visualMode,
+                visibleTexts = snapshot.visibleTexts,
                 imeVisible = snapshot.imeVisible,
                 hasScrollable = snapshot.hasScrollable,
                 feedback = pendingFeedback,
@@ -436,7 +439,7 @@ class AgentController(
                 extraNote = listOfNotNull(
                     obsSystemNote,
                     if (snapshot.visualMode) {
-                        "截图识别摘要：${snapshot.visualSummary}。当前屏幕内容来自截图视觉识别，元素坐标为截图像素坐标。"
+                        "截图识别摘要：${snapshot.visualSummary}。当前屏幕内容来自截图视觉识别，元素坐标已换算为设备原始屏幕像素坐标。"
                     } else null,
                 ).joinToString("；").takeIf { it.isNotBlank() },
                 totalElements = snapshot.elements.size,
@@ -737,6 +740,8 @@ class AgentController(
             val targetRequired = action.type in setOf(ActionType.TAP, ActionType.LONG_PRESS, ActionType.TYPE)
             if (targetRequired && (targetId == null || target == null)) {
                 invalidTargetStreak++
+                val repeatedInvalidTarget = lastInvalidTargetActionKey == action.actionKey
+                lastInvalidTargetActionKey = action.actionKey
                 val available = if (snapshot.elements.isEmpty()) {
                     "当前界面没有任何可操作元素"
                 } else {
@@ -744,7 +749,11 @@ class AgentController(
                 }
                 val targetDescription = targetId?.let { "元素编号 [$it] 不存在" } ?: "动作缺少有效元素编号"
                 val fb = "$targetDescription，$available。当前屏幕没有可验证的操作目标，禁止猜测编号或改用坐标盲点；请先 wait 重新观察，若仍无界面信息则 ask_user 请求用户接管，或 finish 说明无法读取页面。"
-                Log.w(TAG, "invalid_target step=$step id=$targetId streak=$invalidTargetStreak elements=${snapshot.elements.size}")
+                Log.w(
+                    TAG,
+                    "invalid_target step=$step id=$targetId streak=$invalidTargetStreak " +
+                        "repeated=$repeatedInvalidTarget visual=${snapshot.visualMode} elements=${snapshot.elements.size}",
+                )
                 conversation.add(ChatMessage("assistant", raw.trim().take(1200)))
                 timeline.add(
                     TimelineItem(
@@ -757,10 +766,21 @@ class AgentController(
                         action = action.type.wire,
                     ),
                 )
-                if (invalidTargetStreak >= MAX_INVALID_TARGET_STREAK) {
+                if (repeatedInvalidTarget ||
+                    (snapshot.visualMode && snapshot.elements.isEmpty()) ||
+                    invalidTargetStreak >= MAX_INVALID_TARGET_STREAK
+                ) {
+                    val reason = when {
+                        snapshot.visualMode && snapshot.elements.isEmpty() ->
+                            "视觉识别没有返回带坐标的控件，文字描述不能作为点击坐标。"
+                        repeatedInvalidTarget ->
+                            "模型重复提出相同的无效目标 [$targetId]。"
+                        else ->
+                            "连续 $invalidTargetStreak 次收到不存在的界面元素编号。"
+                    }
                     finishWithError(
-                        "页面读取失败",
-                        "连续 $invalidTargetStreak 次收到不存在的界面元素编号，已停止操作，避免盲目点击。当前应用：${snapshot.appLabel}（${snapshot.packageName}）。请检查该应用的无障碍页面读取情况。",
+                        "操作目标无法定位",
+                        "$reason 已停止任务，避免盲目操作和重复消耗推理时间。当前应用：${snapshot.appLabel}（${snapshot.packageName}）。请确认页面可见，并重试；如果是视觉模式，请确保视觉模型能识别出带坐标的控件。",
                         step,
                     )
                     return
@@ -790,6 +810,7 @@ class AgentController(
                 continue
             } else if (targetRequired) {
                 invalidTargetStreak = 0
+                lastInvalidTargetActionKey = null
             }
 
             if (action.type == ActionType.TAP_XY && snapshot.elements.isEmpty() && snapshot.visibleTexts.isEmpty()) {
@@ -1267,10 +1288,10 @@ class AgentController(
                 截图像素尺寸：${visionWidth} x ${visionHeight}。
                 只输出一个完整 JSON 对象，不要 Markdown、代码围栏、注释或解释文字。
                 固定格式：
-                {"screen_summary":"页面简述","has_scrollable":false,"visible_texts":["关键文字"],"elements":[{"id":0,"role":"按钮","text":"控件文字","cx":120,"cy":240,"clickable":true}]}
-                只识别与用户任务和主模型提示直接相关的控件；若用户消息要求备用完整扫描，则识别最明显的真实控件。
-                最多 8 个元素、8 条文字。目标不存在时返回空数组，不得猜测。
-                坐标是当前缩放截图的像素中心点。字段只使用示例中的名称；id 从 0 连续递增。每个元素只保留必要字段。
+                {"screen_summary":"页面简述","elements":[{"id":0,"role":"按钮","text":"控件文字","cx":120,"cy":240,"clickable":true}],"visible_texts":["关键文字"],"has_scrollable":false}
+                必须先输出 elements，再输出 visible_texts，不能把文字列表放在控件列表之前。
+                最多 8 个元素、4 条文字。优先识别真实可操作控件；没有可确认坐标的控件时 elements 才返回空数组，不得猜测。
+                坐标是当前缩放截图的整数像素中心点，cx/cy 必须是数字。字段只使用示例中的名称；id 从 0 连续递增。每个元素只保留必要字段。
                 """.trimIndent(),
             ),
             ChatMessage(
@@ -1310,8 +1331,8 @@ class AgentController(
                 ChatMessage(
                     "system",
                     """你是屏幕识别器。只输出一个合法 JSON 对象，不要解释、Markdown 或代码围栏。
-                    格式：{"screen_summary":"页面简述","has_scrollable":false,"visible_texts":[],"elements":[{"id":0,"role":"按钮","text":"文字","cx":100,"cy":100,"clickable":true}]}
-                    最多 6 个元素和 6 条文字。坐标为截图像素。没有可确认的控件就返回空数组。""".trimIndent(),
+                    格式：{"screen_summary":"页面简述","elements":[{"id":0,"role":"按钮","text":"文字","cx":100,"cy":100,"clickable":true}],"visible_texts":[],"has_scrollable":false}
+                    必须先输出 elements，再输出 visible_texts。最多 6 个元素和 4 条文字。cx/cy 必须是截图像素整数；没有可确认坐标的控件才返回空数组。""".trimIndent(),
                 ),
                 ChatMessage(
                     "user",
@@ -1341,12 +1362,12 @@ class AgentController(
         }
         // A focused miss must not leave the agent blind. Retry once on the same
         // frame with a compact general scan, and only then report an empty screen.
-        if (!visionHint.isNullOrBlank() && visual.elements.isEmpty() && visual.visibleTexts.isEmpty()) {
+        if (!visionHint.isNullOrBlank() && visual.elements.isEmpty()) {
             Log.w(TAG, "vision_fallback reason=empty_focused_result hintChars=${visionHint.length}")
             val fallbackStart = SystemClock.elapsedRealtime()
             val fallbackMessages = visionMessages.dropLast(1) + ChatMessage(
                 "user",
-                "定向识别未找到目标。请重新检查整张截图，概括当前页面，并返回最多 8 个最明显、真实可见的可操作控件及关键文字。不要猜测坐标。任务：${goal.take(300)}",
+                "定向识别没有返回带坐标的控件（即使已经识别到文字也需要继续寻找控件）。请重新检查整张截图，先输出最多 8 个最明显、真实可见的可操作控件及其像素中心坐标，再输出最多 4 条关键文字。不要猜测坐标。任务：${goal.take(300)}",
             )
             rawVision = models.vision.generate(
                 messages = fallbackMessages,
