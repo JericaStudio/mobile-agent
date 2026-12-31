@@ -30,10 +30,7 @@ android {
                 arguments += listOf(
                     "-DCMAKE_BUILD_TYPE=Release",
                     "-DANDROID_STL=c++_static",
-                ) + if (jericaGpuBackend == "VULKAN") listOf(
-                    "-DVulkan_GLSLC_EXECUTABLE=$vulkanSdkPath/Bin/glslc.exe",
-                    "-DSPIRV-Headers_DIR=$vulkanSdkPath/Lib/cmake/SPIRV-Headers",
-                ) else emptyList()
+                )
                 cppFlags += listOf("-O3")
             }
         }
