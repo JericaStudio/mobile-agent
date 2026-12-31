@@ -12,6 +12,9 @@ object LlamaNative {
     external fun nativeBackendInit()
     external fun nativeGpuAvailable(): Boolean
 
+    /** Runtime-only diagnostic; this does not enable GPU inference. */
+    external fun nativeOpenClProbe(): String
+
     external fun nativeLoadModel(
         path: String,
         nCtx: Int,
