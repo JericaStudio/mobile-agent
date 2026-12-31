@@ -12,7 +12,6 @@ object VisionNative {
         nCtx: Int,
         nThreads: Int,
         nBatch: Int,
-        nGpuLayers: Int,
     ): Long
 
     external fun nativeFree(handle: Long)
