@@ -266,7 +266,6 @@ class LlamaEngine(
                     nCtx = nCtx,
                     nThreads = threads,
                     nBatch = batch,
-                    nGpuLayers = 0,
                     useMmap = true,
                     useMlock = false,
                 )
