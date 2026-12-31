@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <chrono>
 #include <memory>
 #include <mutex>
@@ -280,7 +281,17 @@ Java_com_jerica_agent_model_LlamaNative_nativeLoadModel(
     LOGI("Loading model %s (n_ctx=%d, threads=%d, batch=%d, gpu_layers=%d, mmap=%d)",
          path.c_str(), session->n_ctx, session->n_threads, session->n_batch,
          model_params.n_gpu_layers, use_mmap ? 1 : 0);
-    session->model = llama_model_load_from_file(path.c_str(), model_params);
+    try {
+        session->model = llama_model_load_from_file(path.c_str(), model_params);
+    } catch (const std::exception & e) {
+        LOGE("nativeLoadModel: backend exception while loading model: %s", e.what());
+        throw_illegal_state(env, std::string("模型加载时 GPU/后端异常：") + e.what());
+        return 0;
+    } catch (...) {
+        LOGE("nativeLoadModel: unknown backend exception while loading model");
+        throw_illegal_state(env, "模型加载时发生未知 GPU/后端异常");
+        return 0;
+    }
     if (session->model == nullptr) {
         throw_illegal_state(env, "无法加载模型文件（文件损坏、格式不支持或内存不足）");
         return 0;
@@ -299,7 +310,21 @@ Java_com_jerica_agent_model_LlamaNative_nativeLoadModel(
     ctx_params.abort_callback = session_abort_callback;
     ctx_params.abort_callback_data = session.get();
 
-    session->ctx = llama_init_from_model(session->model, ctx_params);
+    try {
+        session->ctx = llama_init_from_model(session->model, ctx_params);
+    } catch (const std::exception & e) {
+        LOGE("nativeLoadModel: backend exception while creating context: %s", e.what());
+        llama_model_free(session->model);
+        session->model = nullptr;
+        throw_illegal_state(env, std::string("创建模型上下文时 GPU/后端异常：") + e.what());
+        return 0;
+    } catch (...) {
+        LOGE("nativeLoadModel: unknown backend exception while creating context");
+        llama_model_free(session->model);
+        session->model = nullptr;
+        throw_illegal_state(env, "创建模型上下文时发生未知 GPU/后端异常");
+        return 0;
+    }
     if (session->ctx == nullptr) {
         llama_model_free(session->model);
         throw_illegal_state(env, "无法创建模型上下文（内存不足，请降低上下文长度或使用更小的模型）");
@@ -713,7 +738,17 @@ Java_com_jerica_agent_model_VisionNative_nativeLoad(
     LOGI("Loading vision model %s (n_ctx=%d, threads=%d, batch=%d, gpu_layers=%d)",
          model_path.c_str(), static_cast<int>(n_ctx), session->n_threads,
          session->n_batch, model_params.n_gpu_layers);
-    session->model = llama_model_load_from_file(model_path.c_str(), model_params);
+    try {
+        session->model = llama_model_load_from_file(model_path.c_str(), model_params);
+    } catch (const std::exception & e) {
+        LOGE("VisionNative.nativeLoad: backend exception while loading model: %s", e.what());
+        throw_illegal_state(env, std::string("视觉模型加载时 GPU/后端异常：") + e.what());
+        return 0;
+    } catch (...) {
+        LOGE("VisionNative.nativeLoad: unknown backend exception while loading model");
+        throw_illegal_state(env, "视觉模型加载时发生未知 GPU/后端异常");
+        return 0;
+    }
     if (session->model == nullptr) {
         throw_illegal_state(env, "无法加载视觉语言模型（文件损坏、GPU 后端不可用或内存不足）");
         return 0;
@@ -729,7 +764,21 @@ Java_com_jerica_agent_model_VisionNative_nativeLoad(
     ctx_params.n_threads_batch = session->n_threads;
     ctx_params.no_perf = true;
     ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
-    session->ctx = llama_init_from_model(session->model, ctx_params);
+    try {
+        session->ctx = llama_init_from_model(session->model, ctx_params);
+    } catch (const std::exception & e) {
+        LOGE("VisionNative.nativeLoad: backend exception while creating context: %s", e.what());
+        llama_model_free(session->model);
+        session->model = nullptr;
+        throw_illegal_state(env, std::string("创建视觉模型上下文时 GPU/后端异常：") + e.what());
+        return 0;
+    } catch (...) {
+        LOGE("VisionNative.nativeLoad: unknown backend exception while creating context");
+        llama_model_free(session->model);
+        session->model = nullptr;
+        throw_illegal_state(env, "创建视觉模型上下文时发生未知 GPU/后端异常");
+        return 0;
+    }
     if (session->ctx == nullptr) {
         llama_model_free(session->model);
         session->model = nullptr;
@@ -741,7 +790,25 @@ Java_com_jerica_agent_model_VisionNative_nativeLoad(
     mtmd_params.use_gpu = n_gpu_layers != 0;
     mtmd_params.n_threads = session->n_threads;
     mtmd_params.print_timings = true;
-    session->mtmd = mtmd_init_from_file(mmproj_path.c_str(), session->model, mtmd_params);
+    try {
+        session->mtmd = mtmd_init_from_file(mmproj_path.c_str(), session->model, mtmd_params);
+    } catch (const std::exception & e) {
+        LOGE("VisionNative.nativeLoad: backend exception while loading mmproj: %s", e.what());
+        llama_free(session->ctx);
+        llama_model_free(session->model);
+        session->ctx = nullptr;
+        session->model = nullptr;
+        throw_illegal_state(env, std::string("加载视觉投影模型时 GPU/后端异常：") + e.what());
+        return 0;
+    } catch (...) {
+        LOGE("VisionNative.nativeLoad: unknown backend exception while loading mmproj");
+        llama_free(session->ctx);
+        llama_model_free(session->model);
+        session->ctx = nullptr;
+        session->model = nullptr;
+        throw_illegal_state(env, "加载视觉投影模型时发生未知 GPU/后端异常");
+        return 0;
+    }
     if (session->mtmd == nullptr || !mtmd_support_vision(session->mtmd)) {
         if (session->mtmd != nullptr) mtmd_free(session->mtmd);
         llama_free(session->ctx);
