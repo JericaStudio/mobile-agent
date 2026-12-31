@@ -813,9 +813,11 @@ class AgentController(
                 lastInvalidTargetActionKey = null
             }
 
-            if (action.type == ActionType.TAP_XY && snapshot.elements.isEmpty() && snapshot.visibleTexts.isEmpty()) {
-                val fb = "当前屏幕没有可读取的元素或文字，坐标点击缺少视觉依据，系统已拦截。请 wait 后重新观察；如果仍无法读取，请 ask_user 请求用户接管或 finish 说明无法读取页面。"
-                Log.w(TAG, "blind_coordinate_tap_blocked step=$step package=${snapshot.packageName}")
+            if (action.type == ActionType.TAP_XY &&
+                snapshot.elements.none { it.clickable && it.enabled }
+            ) {
+                val fb = "当前屏幕没有识别到带有效坐标的可点击控件；可见文字不能作为点击坐标依据，系统已拦截。请 wait 后重新观察；如果仍无法识别，请 ask_user 请求用户接管或 finish 说明无法读取页面。"
+                Log.w(TAG, "blind_coordinate_tap_blocked step=$step package=${snapshot.packageName} visual=${snapshot.visualMode} elements=${snapshot.elements.size}")
                 conversation.add(ChatMessage("assistant", raw.trim().take(1200)))
                 timeline.add(
                     TimelineItem(
@@ -1360,8 +1362,8 @@ class AgentController(
                 )
             }
         }
-        // A focused miss must not leave the agent blind. Retry once on the same
-        // frame with a compact general scan, and only then report an empty screen.
+        // A missing coordinate-bearing control must not leave the agent blind. Retry once
+        // on the same frame with a compact general scan, and only then report an empty screen.
         if (visual.elements.isEmpty()) {
             Log.w(TAG, "vision_fallback reason=missing_coordinate_controls focused=${!visionHint.isNullOrBlank()} hintChars=${visionHint?.length ?: 0}")
             val fallbackStart = SystemClock.elapsedRealtime()
