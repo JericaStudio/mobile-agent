@@ -220,29 +220,6 @@ fun SettingsScreen(
                 }
             }
 
-            SettingCard(
-                title = "GPU 加速（实验）",
-                subtitle = "尝试将模型层卸载到手机 GPU。Adreno 740 尚未验证；未检测到可用 GPU 后端或 GPU 加载失败时会自动使用 CPU。修改后重新加载模型。",
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(
-                        text = if (settings.gpuAcceleration) "尝试 GPU" else "仅使用 CPU",
-                        color = JericaColors.Text,
-                        fontSize = 14.sp,
-                    )
-                    Switch(
-                        checked = settings.gpuAcceleration,
-                        onCheckedChange = { enabled ->
-                            controller.settingsStore.update { it.copy(gpuAcceleration = enabled) }
-                        },
-                    )
-                }
-            }
-
             SectionTitle("执行")
             SettingCard(
                 title = "最大步数",
@@ -444,7 +421,7 @@ private fun ModelRoleCard(
         ModelStatus.NotConfigured -> ChipInfo("未导入", JericaColors.Muted)
         is ModelStatus.Unloaded -> ChipInfo("已导入 · 待加载", JericaColors.Accent)
         is ModelStatus.Loading -> ChipInfo("加载中…", JericaColors.Accent)
-        is ModelStatus.Ready -> ChipInfo(if (status.gpuEnabled) "已就绪 · GPU尝试" else "已就绪 · CPU", JericaColors.Primary)
+        is ModelStatus.Ready -> ChipInfo("已就绪 · CPU", JericaColors.Primary)
         is ModelStatus.Failed -> ChipInfo("加载失败", JericaColors.Danger)
     }
     val recommendation = when (role) {
