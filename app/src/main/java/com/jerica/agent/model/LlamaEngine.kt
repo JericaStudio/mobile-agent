@@ -76,7 +76,6 @@ sealed interface ModelStatus {
         val nCtx: Int,
         val threads: Int,
         val loadedAt: Long,
-        val gpuEnabled: Boolean = false,
     ) : ModelStatus
 
     data class Failed(val file: File?, val message: String) : ModelStatus
@@ -158,11 +157,6 @@ object LlamaRuntime {
     fun ensureBackend() {
         if (!initialised) {
             LlamaNative.nativeBackendInit()
-            // Temporary diagnostic: test whether the app process can load and enumerate
-            // the system_ext OpenCL runtime. This does not enable OpenCL inference.
-            runCatching { LlamaNative.nativeOpenClProbe() }
-                .onSuccess { android.util.Log.i("JericaLlama", "OPENCL_RUNTIME_PROBE\n$it") }
-                .onFailure { android.util.Log.e("JericaLlama", "OPENCL_RUNTIME_PROBE failed", it) }
             initialised = true
         }
     }
@@ -185,7 +179,6 @@ class LlamaEngine(
     private var loadedPath: String? = null
     private var loadedContext: Int = 0
     private var loadedThreads: Int = 0
-    private var loadedGpuRequested: Boolean = false
 
     private val _status = MutableStateFlow<ModelStatus>(ModelStatus.NotConfigured)
     val status: StateFlow<ModelStatus> = _status.asStateFlow()
@@ -196,7 +189,7 @@ class LlamaEngine(
     init {
         scope.launch {
             settingsStore.settings
-                .map { it.pathFor(role) to Triple(it.contextFor(role), it.threads, it.gpuAcceleration) }
+                .map { it.pathFor(role) to Triple(it.contextFor(role), it.threads) }
                 .distinctUntilChanged()
                 .collect { (path, _) -> refreshConfiguration(path) }
         }
@@ -215,7 +208,6 @@ class LlamaEngine(
                     loadedPath != file.absolutePath ||
                     loadedContext != s.contextFor(role) ||
                     loadedThreads != autoThreads(s.threads) ||
-                    loadedGpuRequested != s.gpuAcceleration
                 if (configChanged) {
                     freeHandleLocked()
                 }
@@ -232,7 +224,6 @@ class LlamaEngine(
         loadedPath = null
         loadedContext = 0
         loadedThreads = 0
-        loadedGpuRequested = false
         if (old != 0L) {
             withContext(Dispatchers.IO) {
                 runCatching { LlamaNative.nativeFree(old) }
@@ -252,9 +243,8 @@ class LlamaEngine(
 
         val nCtx = settings.contextFor(role).coerceIn(1024, 16384)
         val threads = autoThreads(settings.threads)
-        val gpuRequested = settings.gpuAcceleration
         if (handle != 0L && loadedPath == file.absolutePath && loadedContext == nCtx &&
-            loadedThreads == threads && loadedGpuRequested == gpuRequested
+            loadedThreads == threads
         ) {
             return handle
         }
@@ -264,10 +254,6 @@ class LlamaEngine(
         try {
             LlamaRuntime.ensureBackend()
             val batch = if (nCtx >= 2048) 512 else 256
-            val gpuLayers = if (gpuRequested && LlamaNative.nativeGpuAvailable()) -1 else 0
-            if (gpuRequested && gpuLayers == 0) {
-                android.util.Log.w("JericaLlama", "GPU acceleration requested, but no GPU backend device is available; loading on CPU")
-            }
             // The native load cannot be interrupted, and returning from
             // withContext re-checks the caller's cancellation. Register the
             // loaded handle inside the non-cancellable block: if the user
@@ -275,46 +261,25 @@ class LlamaEngine(
             // yet the model stays loaded and Ready for the next task instead of
             // leaking a native session that nobody can free.
             val loaded = withContext(Dispatchers.IO + NonCancellable) {
-                var effectiveGpuLayers = gpuLayers
-                val h = try {
-                    LlamaNative.nativeLoadModel(
-                        path = file.absolutePath,
-                        nCtx = nCtx,
-                        nThreads = threads,
-                        nBatch = batch,
-                        nGpuLayers = effectiveGpuLayers,
-                        useMmap = true,
-                        useMlock = false,
-                    )
-                } catch (gpuError: Throwable) {
-                    if (effectiveGpuLayers == 0) throw gpuError
-                    android.util.Log.w(
-                        "JericaLlama",
-                        "GPU model load failed; retrying on CPU: ${gpuError.message}",
-                    )
-                    effectiveGpuLayers = 0
-                    LlamaNative.nativeLoadModel(
-                        path = file.absolutePath,
-                        nCtx = nCtx,
-                        nThreads = threads,
-                        nBatch = batch,
-                        nGpuLayers = 0,
-                        useMmap = true,
-                        useMlock = false,
-                    )
-                }
+                val h = LlamaNative.nativeLoadModel(
+                    path = file.absolutePath,
+                    nCtx = nCtx,
+                    nThreads = threads,
+                    nBatch = batch,
+                    nGpuLayers = 0,
+                    useMmap = true,
+                    useMlock = false,
+                )
                 if (h != 0L) {
                     handle = h
                     loadedPath = file.absolutePath
                     loadedContext = nCtx
                     loadedThreads = threads
-                    loadedGpuRequested = gpuRequested
                     _status.value = ModelStatus.Ready(
                         file = file,
                         nCtx = nCtx,
                         threads = threads,
                         loadedAt = System.currentTimeMillis(),
-                        gpuEnabled = effectiveGpuLayers != 0,
                     )
                 }
                 h
