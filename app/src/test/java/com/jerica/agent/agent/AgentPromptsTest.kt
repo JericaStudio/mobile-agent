@@ -363,4 +363,24 @@ class AgentPromptsTest {
         assertTrue(prompt.contains("不要照抄"))
         assertTrue(prompt.contains("[可滚动]"))
     }
+
+    @Test
+    fun visualTextWithoutCoordinatesCannotBeTreatedAsClickableTargets() {
+        val text = AgentPrompts.buildObservation(
+            appLabel = "系统界面",
+            packageName = "com.android.systemui",
+            width = 1080,
+            height = 2400,
+            elements = emptyList(),
+            isSelf = false,
+            visualMode = true,
+            visibleTexts = listOf("绿色按钮", "继续"),
+        )
+
+        assertTrue(text.contains("视觉观察"))
+        assertTrue(text.contains("绿色按钮、继续"))
+        assertTrue(text.contains("没有对应的控件坐标"))
+        assertTrue(text.contains("禁止 tap、long_press、type 和 tap_xy"))
+    }
+
 }
