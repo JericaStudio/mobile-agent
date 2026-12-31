@@ -5,6 +5,9 @@
 #include <jni.h>
 #include <android/log.h>
 
+#include <dlfcn.h>
+#include <sstream>
+
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
@@ -753,6 +756,111 @@ Java_com_jerica_agent_model_LlamaNative_nativeGenerate(
          session->n_threads, session->n_batch,
          static_cast<long long>(ms(total_start, decode_end)));
     return utf8_to_jstring(env, full);
+}
+
+
+JNIEXPORT jstring JNICALL
+Java_com_jerica_agent_model_LlamaNative_nativeOpenClProbe(JNIEnv * env, jobject) {
+    constexpr const char * library_path = "/system_ext/lib64/libOpenCL_system.so";
+    using cl_int = int32_t;
+    using cl_uint = uint32_t;
+    using cl_bitfield = uint64_t;
+    using cl_device_type = cl_bitfield;
+    using cl_platform_id = void *;
+    using cl_device_id = void *;
+    using get_platform_ids_fn = cl_int (*)(cl_uint, cl_platform_id *, cl_uint *);
+    using get_platform_info_fn = cl_int (*)(cl_platform_id, cl_uint, size_t, void *, size_t *);
+    using get_device_ids_fn = cl_int (*)(cl_platform_id, cl_device_type, cl_uint, cl_device_id *, cl_uint *);
+    using get_device_info_fn = cl_int (*)(cl_device_id, cl_uint, size_t, void *, size_t *);
+
+    std::ostringstream out;
+    out << "library=" << library_path << "\n";
+    dlerror();
+    void * handle = dlopen(library_path, RTLD_NOW | RTLD_LOCAL);
+    if (handle == nullptr) {
+        const char * error = dlerror();
+        out << "dlopen=FAILED\n";
+        out << "dlerror=" << (error != nullptr ? error : "unknown") << "\n";
+        LOGE("OpenCL probe dlopen failed: %s", error != nullptr ? error : "unknown");
+        return utf8_to_jstring(env, out.str());
+    }
+
+    auto get_platform_ids = reinterpret_cast<get_platform_ids_fn>(dlsym(handle, "clGetPlatformIDs"));
+    auto get_platform_info = reinterpret_cast<get_platform_info_fn>(dlsym(handle, "clGetPlatformInfo"));
+    auto get_device_ids = reinterpret_cast<get_device_ids_fn>(dlsym(handle, "clGetDeviceIDs"));
+    auto get_device_info = reinterpret_cast<get_device_info_fn>(dlsym(handle, "clGetDeviceInfo"));
+    out << "dlopen=OK\n";
+    out << "symbol.clGetPlatformIDs=" << (get_platform_ids ? "OK" : "MISSING") << "\n";
+    out << "symbol.clGetPlatformInfo=" << (get_platform_info ? "OK" : "MISSING") << "\n";
+    out << "symbol.clGetDeviceIDs=" << (get_device_ids ? "OK" : "MISSING") << "\n";
+    out << "symbol.clGetDeviceInfo=" << (get_device_info ? "OK" : "MISSING") << "\n";
+
+    if (!get_platform_ids || !get_platform_info || !get_device_ids || !get_device_info) {
+        out << "probe=INCOMPLETE\n";
+        dlclose(handle);
+        return utf8_to_jstring(env, out.str());
+    }
+
+    constexpr cl_uint CL_PLATFORM_NAME = 0x0902;
+    constexpr cl_uint CL_PLATFORM_VENDOR = 0x0903;
+    constexpr cl_uint CL_DEVICE_NAME = 0x102B;
+    constexpr cl_uint CL_DEVICE_VENDOR = 0x102C;
+    constexpr cl_device_type CL_DEVICE_TYPE_ALL = 0xFFFFFFFFULL;
+    cl_uint platform_count = 0;
+    const cl_int platform_count_rc = get_platform_ids(0, nullptr, &platform_count);
+    out << "clGetPlatformIDs.count_rc=" << platform_count_rc << "\n";
+    out << "platform_count=" << platform_count << "\n";
+    if (platform_count_rc != 0 || platform_count == 0) {
+        out << "probe=" << (platform_count_rc == 0 ? "NO_PLATFORMS" : "PLATFORM_ENUMERATION_FAILED") << "\n";
+        dlclose(handle);
+        return utf8_to_jstring(env, out.str());
+    }
+
+    std::vector<cl_platform_id> platforms(platform_count);
+    const cl_int platforms_rc = get_platform_ids(platform_count, platforms.data(), nullptr);
+    out << "clGetPlatformIDs.list_rc=" << platforms_rc << "\n";
+    if (platforms_rc != 0) {
+        out << "probe=PLATFORM_LIST_FAILED\n";
+        dlclose(handle);
+        return utf8_to_jstring(env, out.str());
+    }
+
+    auto read_info = [](auto fn, auto object, cl_uint key) -> std::string {
+        size_t size = 0;
+        if (fn(object, key, 0, nullptr, &size) != 0 || size == 0 || size > 4096) return {};
+        std::vector<char> value(size + 1, '\0');
+        if (fn(object, key, size, value.data(), nullptr) != 0) return {};
+        return std::string(value.data());
+    };
+
+    cl_uint total_devices = 0;
+    for (cl_uint i = 0; i < platform_count; ++i) {
+        const std::string platform_name = read_info(get_platform_info, platforms[i], CL_PLATFORM_NAME);
+        const std::string platform_vendor = read_info(get_platform_info, platforms[i], CL_PLATFORM_VENDOR);
+        out << "platform[" << i << "].name=" << (platform_name.empty() ? "<unavailable>" : platform_name) << "\n";
+        out << "platform[" << i << "].vendor=" << (platform_vendor.empty() ? "<unavailable>" : platform_vendor) << "\n";
+        cl_uint device_count = 0;
+        const cl_int device_count_rc = get_device_ids(platforms[i], CL_DEVICE_TYPE_ALL, 0, nullptr, &device_count);
+        out << "platform[" << i << "].clGetDeviceIDs.count_rc=" << device_count_rc << "\n";
+        out << "platform[" << i << "].device_count=" << device_count << "\n";
+        if (device_count_rc != 0 || device_count == 0) continue;
+        std::vector<cl_device_id> devices(device_count);
+        const cl_int devices_rc = get_device_ids(platforms[i], CL_DEVICE_TYPE_ALL, device_count, devices.data(), nullptr);
+        out << "platform[" << i << "].clGetDeviceIDs.list_rc=" << devices_rc << "\n";
+        if (devices_rc != 0) continue;
+        for (cl_uint j = 0; j < device_count; ++j) {
+            ++total_devices;
+            const std::string device_name = read_info(get_device_info, devices[j], CL_DEVICE_NAME);
+            const std::string device_vendor = read_info(get_device_info, devices[j], CL_DEVICE_VENDOR);
+            out << "device[" << i << "][" << j << "].name=" << (device_name.empty() ? "<unavailable>" : device_name) << "\n";
+            out << "device[" << i << "][" << j << "].vendor=" << (device_vendor.empty() ? "<unavailable>" : device_vendor) << "\n";
+        }
+    }
+    out << "total_device_count=" << total_devices << "\n";
+    out << "probe=" << (total_devices > 0 ? "GPU_DEVICE_FOUND" : "NO_DEVICES") << "\n";
+    LOGI("OpenCL probe completed: platforms=%u devices=%u", platform_count, total_devices);
+    dlclose(handle);
+    return utf8_to_jstring(env, out.str());
 }
 
 } // extern "C"
