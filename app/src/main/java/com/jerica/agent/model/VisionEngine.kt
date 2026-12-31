@@ -43,7 +43,6 @@ class VisionEngine {
                 nCtx = nCtx.coerceIn(1024, 8192),
                 nThreads = nThreads.coerceIn(1, 8),
                 nBatch = nBatch.coerceIn(32, 1024),
-                nGpuLayers = 0,
             )
             if (h != 0L) {
                 handle = h
