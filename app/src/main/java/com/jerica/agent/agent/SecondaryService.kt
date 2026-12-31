@@ -192,3 +192,39 @@ class SecondaryService(
         return text
     }
 }
+
+
+/**
+ * A finish decision only needs a second opinion when the main model's report
+ * is not corroborated by the visible screen, or a previous verification
+ * already rejected the finish action.
+ */
+internal fun shouldVerifyFinish(
+    summary: String,
+    appLabel: String,
+    elements: List<PromptElement>,
+    visibleTexts: List<String>,
+    previousRejections: Int,
+): Boolean {
+    if (previousRejections > 0) return true
+
+    val genericLabels = setOf("确定", "取消", "返回", "更多", "首页", "关闭", "完成", "下一步", "搜索")
+    val summaryText = summary.replace(Regex("\\s+"), " ").trim()
+    if (summaryText.isBlank()) return true
+
+    val evidence = sequence {
+        yieldAll(visibleTexts)
+        for (element in elements) {
+            yield(element.text)
+            yield(element.desc)
+        }
+    }.map { it.replace(Regex("\\s+"), " ").trim() }
+        .filter { it.length >= 3 && it != appLabel && it !in genericLabels }
+        .distinct()
+
+    // With no readable screen evidence, do not trust a completion claim alone.
+    if (!evidence.any()) return true
+
+    // A report that names visible content or the current app is corroborated.
+    return evidence.none { summaryText.contains(it, ignoreCase = true) }
+}

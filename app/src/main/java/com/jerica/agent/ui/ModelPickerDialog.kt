@@ -142,6 +142,8 @@ fun ModelPickerDialog(
                             text = when (role) {
                                 ModelRole.PRIMARY -> "主模型负责规划每一步操作。选一个模型从 hf-mirror.com 镜像直接下载并自动导入。"
                                 ModelRole.SECONDARY -> "副模型负责界面筛选、结果核验与排障。选一个模型从 hf-mirror.com 镜像直接下载并自动导入。"
+                                ModelRole.VISION -> "视觉语言模型负责理解屏幕截图。视觉模式还必须安装配套的 mmproj 文件。"
+                                ModelRole.VISION_PROJECTOR -> "mmproj 是视觉编码器文件，必须与 Qwen3-VL-2B 视觉语言模型配套。"
                             },
                             color = JericaColors.Muted,
                             fontSize = 12.sp,

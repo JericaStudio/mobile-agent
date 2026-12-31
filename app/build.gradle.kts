@@ -7,6 +7,32 @@ plugins {
     id("org.jetbrains.kotlin.plugin.serialization")
 }
 
+// GPU backends are opt-in. Vulkan uses the host Vulkan SDK for shader tools
+// and the Android NDK sysroot for target headers/libraries (configured in CMake).
+val openClLoaderFile = file("src/main/jniLibs/arm64-v8a/libOpenCL.so")
+val jericaGpuBackend = providers.gradleProperty("jericaGpuBackend").orElse("CPU").get().uppercase()
+val vulkanSdk = providers.environmentVariable("VULKAN_SDK").orNull?.let { file(it) }
+if (jericaGpuBackend !in setOf("CPU", "OPENCL", "VULKAN")) {
+    throw GradleException("Unsupported jericaGpuBackend=$jericaGpuBackend. Use CPU, OPENCL, or VULKAN.")
+}
+if (jericaGpuBackend == "OPENCL" && !openClLoaderFile.isFile) {
+    throw GradleException(
+        "OPENCL backend requested, but libOpenCL.so is missing. Run scripts/prepare-opencl-android.ps1 first."
+    )
+}
+if (jericaGpuBackend == "VULKAN") {
+    if (vulkanSdk == null || !vulkanSdk.isDirectory) {
+        throw GradleException("VULKAN backend requested, but VULKAN_SDK is not set to an installed Vulkan SDK.")
+    }
+    if (!vulkanSdk.resolve("Bin/glslc.exe").isFile) {
+        throw GradleException("VULKAN backend requested, but ${vulkanSdk.resolve("Bin/glslc.exe")} is missing.")
+    }
+    if (!vulkanSdk.resolve("Lib/cmake/SPIRV-Headers/SPIRV-HeadersConfig.cmake").isFile) {
+        throw GradleException("VULKAN backend requested, but SPIRV-Headers CMake package is missing from VULKAN_SDK.")
+    }
+}
+val vulkanSdkPath = vulkanSdk?.absolutePath?.replace('\\', '/')
+
 android {
     namespace = "com.jerica.agent"
     compileSdk = 36
@@ -21,7 +47,7 @@ android {
         ndk {
             // arm64-v8a covers modern phones; x86_64 is kept so the app can be
             // exercised on the Android emulator during development.
-            abiFilters += listOf("arm64-v8a", "x86_64")
+            abiFilters += if (jericaGpuBackend == "CPU") listOf("arm64-v8a", "x86_64") else listOf("arm64-v8a")
         }
 
         externalNativeBuild {
@@ -29,7 +55,11 @@ android {
                 arguments += listOf(
                     "-DCMAKE_BUILD_TYPE=Release",
                     "-DANDROID_STL=c++_static",
-                )
+                    "-DJERICA_GPU_BACKEND=$jericaGpuBackend",
+                ) + if (jericaGpuBackend == "VULKAN") listOf(
+                    "-DVulkan_GLSLC_EXECUTABLE=$vulkanSdkPath/Bin/glslc.exe",
+                    "-DSPIRV-Headers_DIR=$vulkanSdkPath/Lib/cmake/SPIRV-Headers",
+                ) else emptyList()
                 cppFlags += listOf("-O3")
             }
         }

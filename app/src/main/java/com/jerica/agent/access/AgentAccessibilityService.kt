@@ -4,6 +4,9 @@ import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.accessibilityservice.GestureDescription
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.ColorSpace
+import android.view.Display
 import android.graphics.Path
 import android.graphics.Rect
 import android.os.Build
@@ -24,7 +27,10 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.io.ByteArrayOutputStream
+import androidx.core.content.ContextCompat
 import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 /**
  * The "hands and eyes" of Jerica. It reads the active window's accessibility
@@ -125,6 +131,119 @@ class AgentAccessibilityService : AccessibilityService() {
     // ---------------------------------------------------------------------
     // Screen capture
     // ---------------------------------------------------------------------
+
+    /**
+     * Captures the active display through the AccessibilityService screenshot
+     * capability and returns a bounded JPEG suitable for the local vision model.
+     * This API is available from Android 11 (API 30).
+     */
+    suspend fun captureScreenshotJpeg(
+        maxDimension: Int = 0,
+        quality: Int = 88,
+    ): ByteArray {
+        check(Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            "系统版本低于 Android 11，当前不支持无障碍服务截图"
+        }
+        val captured = withContext(Dispatchers.Main.immediate) {
+            suspendCancellableCoroutine<Bitmap> { continuation ->
+                try {
+                    takeScreenshot(
+                        Display.DEFAULT_DISPLAY,
+                        ContextCompat.getMainExecutor(this@AgentAccessibilityService),
+                        object : TakeScreenshotCallback {
+                            override fun onSuccess(result: ScreenshotResult) {
+                                val buffer = result.hardwareBuffer
+                                val software = try {
+                                    val hardware = Bitmap.wrapHardwareBuffer(
+                                        buffer,
+                                        result.colorSpace ?: ColorSpace.get(ColorSpace.Named.SRGB),
+                                    )
+                                    try {
+                                        hardware?.copy(Bitmap.Config.ARGB_8888, false)
+                                    } finally {
+                                        hardware?.recycle()
+                                    }
+                                } catch (t: Throwable) {
+                                    null
+                                } finally {
+                                    buffer.close()
+                                }
+                                if (continuation.isActive) {
+                                    if (software != null) continuation.resume(software)
+                                    else continuation.resumeWithException(
+                                        IllegalStateException("无法将系统截图转换为 Bitmap")
+                                    )
+                                } else {
+                                    software?.recycle()
+                                }
+                            }
+
+                            override fun onFailure(errorCode: Int) {
+                                if (continuation.isActive) {
+                                    continuation.resumeWithException(
+                                        IllegalStateException("系统截图失败，错误码=$errorCode（可能是安全窗口或系统限制）")
+                                    )
+                                }
+                            }
+                        },
+                    )
+                } catch (t: Throwable) {
+                    if (continuation.isActive) continuation.resumeWithException(t)
+                }
+            }
+        }
+
+        return withContext(Dispatchers.IO) {
+            try {
+                val scale = if (maxDimension > 0) {
+                    minOf(1f, maxDimension.toFloat() / maxOf(captured.width, captured.height).toFloat())
+                } else 1f
+                val output = if (scale < 1f) {
+                    Bitmap.createScaledBitmap(
+                        captured,
+                        (captured.width * scale).toInt().coerceAtLeast(1),
+                        (captured.height * scale).toInt().coerceAtLeast(1),
+                        true,
+                    )
+                } else captured
+                try {
+                    ByteArrayOutputStream().use { stream ->
+                        check(output.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(60, 95), stream)) {
+                            "截图 JPEG 编码失败"
+                        }
+                        stream.toByteArray()
+                    }
+                } finally {
+                    if (output !== captured) output.recycle()
+                }
+            } finally {
+                captured.recycle()
+            }
+        }
+    }
+
+    /**
+     * Returns only display/app metadata for screenshot mode. It does not traverse
+     * the accessibility node tree; all screen content comes from the vision model.
+     */
+    fun currentScreenMetadata(): ScreenSnapshot {
+        val dm = resources.displayMetrics
+        val pkg = lastPackage.takeIf { it.isNotBlank() } ?: packageName
+        return ScreenSnapshot(
+            packageName = pkg,
+            appLabel = labelFor(pkg),
+            width = dm.widthPixels.coerceAtLeast(1),
+            height = dm.heightPixels.coerceAtLeast(1),
+            elements = emptyList(),
+            nodesById = emptyMap(),
+            isSelf = pkg == packageName,
+            imeVisible = false,
+            hasScrollable = false,
+            visibleTexts = emptyList(),
+            truncated = false,
+            visualMode = true,
+        )
+    }
 
     private class Builder(
         val node: AccessibilityNodeInfo,
@@ -579,6 +698,42 @@ class AgentAccessibilityService : AccessibilityService() {
 
     suspend fun globalAction(action: Int): Boolean = withContext(Dispatchers.Main.immediate) {
         runCatching { performGlobalAction(action) }.getOrDefault(false)
+    }
+
+    suspend fun typeAtCoordinates(
+        x: Int,
+        y: Int,
+        text: String,
+        submit: Boolean,
+    ): ActionResult = withContext(Dispatchers.Main.immediate) {
+        val dm = resources.displayMetrics
+        if (x !in 0 until dm.widthPixels || y !in 0 until dm.heightPixels) {
+            return@withContext ActionResult(false, "视觉输入坐标超出屏幕范围")
+        }
+        if (!tapAt(x.toFloat(), y.toFloat(), 55L)) {
+            return@withContext ActionResult(false, "无法点击视觉识别到的输入框")
+        }
+        delay(250L)
+        val focused = runCatching {
+            rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        }.getOrNull()
+        if (focused == null || !focused.isEditable) {
+            return@withContext ActionResult(false, "输入框没有暴露可访问的输入焦点；视觉模式暂时无法向该自定义输入框输入")
+        }
+        val args = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+        }
+        val ok = runCatching {
+            focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        }.getOrDefault(false)
+        if (!ok) return@withContext ActionResult(false, "系统拒绝向视觉识别到的输入框设置文本")
+        if (submit) {
+            val entered = if (Build.VERSION.SDK_INT >= 30) runCatching {
+                focused.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+            }.getOrDefault(false) else false
+            if (!entered) return@withContext ActionResult(true, "已输入文字，但无法触发键盘提交")
+        }
+        ActionResult(true, if (submit) "已输入文字并提交" else "已输入文字")
     }
 
     suspend fun typeInto(

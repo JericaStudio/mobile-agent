@@ -1,5 +1,6 @@
 package com.jerica.agent.agent
 
+import com.jerica.agent.model.ChatMessage
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -18,6 +19,52 @@ class AgentPromptsTest {
             cy = 200 + i,
             clickable = i % 3 != 0,
             editable = i % 3 == 0,
+        )
+    }
+
+    @Test
+    fun secondaryFinishVerificationRunsOnlyWhenEvidenceIsWeakOrPreviouslyRejected() {
+        val visible = listOf("芭芭农场", "今日可领水果")
+        val elements = listOf(
+            PromptElement(id = 1, role = "文本", text = "芭芭农场"),
+            PromptElement(id = 2, role = "可点击", text = "今日可领水果", clickable = true),
+        )
+
+        assertFalse(
+            shouldVerifyFinish(
+                summary = "已进入芭芭农场",
+                appLabel = "支付宝",
+                elements = elements,
+                visibleTexts = visible,
+                previousRejections = 0,
+            ),
+        )
+        assertTrue(
+            shouldVerifyFinish(
+                summary = "任务完成",
+                appLabel = "支付宝",
+                elements = elements,
+                visibleTexts = visible,
+                previousRejections = 0,
+            ),
+        )
+        assertTrue(
+            shouldVerifyFinish(
+                summary = "已进入芭芭农场",
+                appLabel = "支付宝",
+                elements = elements,
+                visibleTexts = visible,
+                previousRejections = 1,
+            ),
+        )
+        assertTrue(
+            shouldVerifyFinish(
+                summary = "已进入芭芭农场",
+                appLabel = "支付宝",
+                elements = emptyList(),
+                visibleTexts = emptyList(),
+                previousRejections = 0,
+            ),
         )
     }
 
@@ -67,6 +114,8 @@ class AgentPromptsTest {
         assertFalse(text.contains("[0]"))
         assertTrue(text.contains("open_app"))
         assertTrue(text.contains("finish"))
+        assertTrue(text.contains("只有用户目标确实要求打开或操作其他应用时"))
+        assertTrue(text.contains("如果用户是在询问信息、寻求解释或要求直接回答，不要打开应用，使用 finish"))
         // Weak local models tend to echo a bundle id that appears in the prompt
         // back as the app name, so the self-screen text must not contain one.
         assertFalse(text.contains("com.jerica.agent"))
@@ -82,8 +131,10 @@ class AgentPromptsTest {
             budgetChars = 1200,
             isSelf = true,
         )
-        assertTrue(messages[0].content.contains("open_app"))
+        assertTrue(messages[0].content.contains("只有确实需要时才建议 open_app"))
+        assertTrue(messages[0].content.contains("信息问答、解释或无需操作手机的请求"))
         assertTrue(messages[1].content.contains("Jerica 助手自己的界面"))
+        assertTrue(messages[1].content.contains("普通问答或无需操作手机的请求应 finish"))
         assertFalse(messages[1].content.contains("当前界面元素"))
     }
 
@@ -104,6 +155,40 @@ class AgentPromptsTest {
     }
 
     @Test
+    fun compactConversationHistoryPreservesStablePrefixAndRecentTurns() {
+        val messages = listOf(
+            ChatMessage("system", "固定系统提示"),
+            ChatMessage("user", "固定原始任务"),
+            ChatMessage("user", "旧界面观察一"),
+            ChatMessage("assistant", """{"action":"tap","args":{"id":1}}"""),
+            ChatMessage("user", "旧界面观察二"),
+            ChatMessage("assistant", """{"action":"wait","args":{"ms":500}}"""),
+            ChatMessage("user", "最近界面观察三"),
+            ChatMessage("assistant", """{"action":"tap","args":{"id":3}}"""),
+            ChatMessage("user", "当前界面观察四"),
+        )
+        val compacted = AgentPrompts.compactConversationHistory(messages)
+
+        assertEquals("固定系统提示", compacted[0].content)
+        assertEquals("固定原始任务", compacted[1].content)
+        assertTrue(compacted[2].content.startsWith("【较早步骤摘要】"))
+        assertTrue(compacted[2].content.contains("旧界面观察一"))
+        assertTrue(compacted[2].content.contains("tap"))
+        assertEquals(messages.takeLast(4), compacted.takeLast(4))
+        assertEquals(7, compacted.size)
+    }
+
+    @Test
+    fun compactConversationHistoryLeavesShortHistoryUnchanged() {
+        val messages = listOf(
+            ChatMessage("system", "固定系统提示"),
+            ChatMessage("user", "固定原始任务"),
+            ChatMessage("user", "当前观察"),
+        )
+        assertEquals(messages, AgentPrompts.compactConversationHistory(messages))
+    }
+
+    @Test
     fun systemPromptListsAppsAndRoleRules() {
         val prompt = AgentPrompts.buildSystemPrompt(listOf("设置", "相机", "微信"), 1080, 2400)
         assertTrue(prompt.contains("设置、相机、微信"))
@@ -112,7 +197,8 @@ class AgentPromptsTest {
         assertTrue(prompt.contains("finish"))
         // Tiny local models only reliably emit JSON when the prompt shows a JSON
         // template; keep it abstract so the task's content is not echoed back.
-        assertTrue(prompt.contains("""{"thought":"我的想法","action":"动作名","args":{...}}"""))
+        assertTrue(prompt.contains("""{"thought":"我的想法","action":"动作名","args":{...},"vision_hint":"下一次截图重点识别的控件或区域"}"""))
+        assertTrue(prompt.contains("vision_hint：每次动作都应填写的下一屏定向识别提示"))
     }
 
     @Test
@@ -150,6 +236,24 @@ class AgentPromptsTest {
     }
 
     @Test
+    fun taskMessageDefinesNavigationCompletionBoundary() {
+        val task = AgentPrompts.buildTaskMessage("打开支付宝，进入芭芭农场")
+        assertTrue(task.contains("打开/进入某个应用或指定页面"))
+        assertTrue(task.contains("当前屏幕已经显示该目标应用/页面时，立即使用 finish"))
+        assertTrue(task.contains("不要继续点击该页面内的签到、领取、浇水、施肥"))
+        assertTrue(task.contains("只有用户明确要求这些页面内操作时才继续"))
+    }
+
+    @Test
+    fun systemPromptDefinesNavigationTaskBoundary() {
+        val prompt = AgentPrompts.buildSystemPrompt(listOf("支付宝"), 1080, 2400)
+        assertTrue(prompt.contains("用户只要求打开应用或进入指定页面时"))
+        assertTrue(prompt.contains("立即输出 finish"))
+        assertTrue(prompt.contains("不得继续点击目标页面内的签到、领取奖励"))
+        assertTrue(prompt.contains("这个动作是否仍然是到达用户目标所必需的"))
+    }
+
+    @Test
     fun taskGoalIsIncludedInTaskMessageAndEveryObservation() {
         val goal = "打开设置，查看 Android 版本"
         val task = AgentPrompts.buildTaskMessage(goal)
@@ -166,7 +270,25 @@ class AgentPromptsTest {
             goal = goal,
         )
         assertTrue(observation.contains("【用户任务】$goal"))
+        assertTrue(observation.contains("目标页面一旦显示就立即 finish"))
         assertTrue(observation.indexOf("【用户任务】") < observation.indexOf("【当前界面】"))
+    }
+
+    @Test
+    fun androidVersionQuestionAddsFinishOnlyConstraintToObservation() {
+        val text = AgentPrompts.buildObservation(
+            appLabel = "Jerica",
+            packageName = "com.jerica.agent",
+            width = 1080,
+            height = 2400,
+            elements = emptyList(),
+            isSelf = true,
+            goal = "本机的安卓版本是多少",
+        )
+        assertTrue(text.contains("这是设备信息问答"))
+        assertTrue(text.contains("直接使用系统提示中的【设备信息】回答"))
+        assertTrue(text.contains("输出 finish"))
+        assertTrue(text.contains("禁止输出 open_app"))
     }
 
     @Test
@@ -213,20 +335,52 @@ class AgentPromptsTest {
     }
 
     @Test
-    fun primaryReplyBudgetIsNoLongerCappedAt360Tokens() {
-        assertTrue(AgentPrompts.primaryReplyTokens(4096) >= 1024)
+    fun primaryReplyBudgetIsCappedForFasterLocalInference() {
         assertEquals(AgentPrompts.PRIMARY_MAX_NEW_TOKENS, AgentPrompts.primaryReplyTokens(4096))
         assertEquals(AgentPrompts.PRIMARY_MAX_NEW_TOKENS, AgentPrompts.primaryReplyTokens(8192))
-        assertEquals(512, AgentPrompts.primaryReplyTokens(2048))
-        assertEquals(384, AgentPrompts.primaryReplyTokens(1024))
+        assertEquals(384, AgentPrompts.primaryReplyTokens(2048))
+        assertEquals(256, AgentPrompts.primaryReplyTokens(1024))
     }
 
     @Test
-    fun systemPromptRequestsDetailedChainOfThought() {
+    fun systemPromptIncludesDeviceAndroidVersionAndDirectAnswerRule() {
+        val prompt = AgentPrompts.buildSystemPrompt(
+            listOf("设置"),
+            1080,
+            2400,
+            androidVersion = "16 (API 36)",
+        )
+        assertTrue(prompt.contains("【设备信息】Android 版本：16 (API 36)"))
+        assertTrue(prompt.contains("询问本机 Android/安卓系统版本时"))
+        assertTrue(prompt.contains("禁止调用 open_app"))
+    }
+
+    @Test
+    fun systemPromptRequestsConciseActionRationale() {
         val prompt = AgentPrompts.buildSystemPrompt(listOf("设置", "相机"), 1080, 2400)
-        assertTrue(prompt.contains("思维链"))
-        assertTrue(prompt.contains("完整思考过程"))
+        assertTrue(prompt.contains("简短的操作依据"))
+        assertTrue(prompt.contains("不要输出详细思维链"))
         assertTrue(prompt.contains("不要照抄"))
         assertTrue(prompt.contains("[可滚动]"))
     }
+
+    @Test
+    fun visualTextWithoutCoordinatesCannotBeTreatedAsClickableTargets() {
+        val text = AgentPrompts.buildObservation(
+            appLabel = "系统界面",
+            packageName = "com.android.systemui",
+            width = 1080,
+            height = 2400,
+            elements = emptyList(),
+            isSelf = false,
+            visualMode = true,
+            visibleTexts = listOf("绿色按钮", "继续"),
+        )
+
+        assertTrue(text.contains("视觉观察"))
+        assertTrue(text.contains("绿色按钮、继续"))
+        assertTrue(text.contains("没有对应的控件坐标"))
+        assertTrue(text.contains("禁止 tap、long_press、type 和 tap_xy"))
+    }
+
 }

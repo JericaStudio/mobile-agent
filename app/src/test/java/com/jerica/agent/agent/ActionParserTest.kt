@@ -28,6 +28,16 @@ class ActionParserTest {
     }
 
     @Test
+    fun parsesOptionalVisionHintWithoutAddingItToActionArguments() {
+        val action = success(
+            """{"thought":"打开搜索页","action":"tap","args":{"id":7},"vision_hint":"优先识别搜索输入框和联系人结果"}""",
+        )
+        assertEquals("优先识别搜索输入框和联系人结果", action.visionHint)
+        assertEquals(7, action.args.intOrNull("id"))
+        assertFalse(action.args.toString().contains("vision_hint"))
+    }
+
+    @Test
     fun parsesMarkdownFencesAndProse() {
         val action = success(
             "好的，我来操作：\n```json\n{\"thought\":\"打开设置\",\"action\":\"open_app\",\"args\":{\"name\":\"设置\"}}\n```\n",
@@ -104,6 +114,16 @@ class ActionParserTest {
         val pkg = success("""{"action":"open_app","args":{"package":"com.tencent.mm"}}""")
         assertEquals("com.tencent.mm", pkg.args.rawString("package"))
         failure("""{"action":"open_app","args":{}}""")
+    }
+
+    @Test
+    fun invalidOpenAppIncludesRawOutputForDiagnostics() {
+        val raw = """{"thought":"查看系统信息","action":"open_app","args":{}}"""
+        val result = ActionParser.parse(raw)
+        assertTrue(result is ActionParseResult.Failure)
+        val failure = result as ActionParseResult.Failure
+        assertTrue(failure.reason.contains("需要 name"))
+        assertEquals(raw, failure.rawSnippet)
     }
 
     @Test

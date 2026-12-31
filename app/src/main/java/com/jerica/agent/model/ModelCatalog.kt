@@ -102,6 +102,34 @@ object ModelCatalog {
         summary = "Meta 的 1B 轻量指令模型。",
     )
 
+    val visionModel = ModelOption(
+        id = "qwen3-vl-2b-instruct-q4_k_m",
+        displayName = "Qwen3-VL-2B-Instruct",
+        quant = "Q4_K_M",
+        fileName = "Qwen3VL-2B-Instruct-Q4_K_M.gguf",
+        repo = "Qwen/Qwen3-VL-2B-Instruct-GGUF",
+        sizeBytes = -1L,
+        summary = "视觉语言模型本体；必须同时下载 mmproj 文件。",
+    )
+
+    val visionMmproj = ModelOption(
+        id = "qwen3-vl-2b-mmproj-q8_0",
+        displayName = "Qwen3-VL-2B mmproj",
+        quant = "Q8_0",
+        fileName = "mmproj-Qwen3VL-2B-Instruct-Q8_0.gguf",
+        repo = "Qwen/Qwen3-VL-2B-Instruct-GGUF",
+        sizeBytes = -1L,
+        summary = "视觉投影文件；与 Qwen3-VL-2B 语言模型配套使用。",
+    )
+
+    val visionChoices: List<ModelChoice> = listOf(
+        ModelChoice(visionModel, "推荐", "Qwen3-VL-2B Q4_K_M，约 1.11 GB；截图识别需要额外 mmproj 文件。", highlight = true),
+    )
+
+    val visionProjectorChoices: List<ModelChoice> = listOf(
+        ModelChoice(visionMmproj, "必需", "Q8_0 mmproj，约 445 MB；必须与上面的 Qwen3-VL-2B 配套。", highlight = true),
+    )
+
     val primaryChoices: List<ModelChoice> = listOf(
         ModelChoice(
             option = qwen3b,
@@ -159,11 +187,13 @@ object ModelCatalog {
     fun choices(role: ModelRole): List<ModelChoice> = when (role) {
         ModelRole.PRIMARY -> primaryChoices
         ModelRole.SECONDARY -> secondaryChoices
+        ModelRole.VISION -> visionChoices
+        ModelRole.VISION_PROJECTOR -> visionProjectorChoices
     }
 
     /** Every distinct option offered for any role. */
     val allOptions: List<ModelOption> by lazy {
-        (primaryChoices + secondaryChoices).map { it.option }.distinctBy { it.id }
+        (primaryChoices + secondaryChoices + visionChoices + visionProjectorChoices).map { it.option }.distinctBy { it.id }
     }
 
     /** Finds the catalog entry (if any) installed under [fileName] for [role]. */

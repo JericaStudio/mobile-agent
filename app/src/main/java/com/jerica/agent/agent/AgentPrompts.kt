@@ -23,19 +23,17 @@ data class PromptElement(
 )
 
 object AgentPrompts {
-    /** Upper bound for one primary-model reply (long chain-of-thought + final answer). */
-    const val PRIMARY_MAX_NEW_TOKENS = 1536
+    /** Upper bound for one primary-model reply; actions should be concise JSON. */
+    const val PRIMARY_MAX_NEW_TOKENS = 512
 
     /**
-     * Reply budget for the primary model at a given context size. The old fixed
-     * 360-token cap cut off longer thinking and final answers; this reserves
-     * enough room for reasoning while leaving the prompt room it needs.
+     * Keeps local inference responsive while reserving enough room for a short
+     * action rationale, the JSON arguments, or a concise final answer.
      */
     fun primaryReplyTokens(contextSize: Int): Int = when {
-        contextSize >= 4096 -> PRIMARY_MAX_NEW_TOKENS
-        contextSize >= 3072 -> 1024
-        contextSize >= 2048 -> 512
-        else -> 384
+        contextSize >= 3072 -> PRIMARY_MAX_NEW_TOKENS
+        contextSize >= 2048 -> 384
+        else -> 256
     }.coerceAtMost((contextSize - 384).coerceAtLeast(128))
 
     private fun String.oneLine(max: Int): String =
@@ -127,6 +125,58 @@ object AgentPrompts {
     }
 
     /**
+     * Replaces old interaction turns with one compact summary while keeping
+     * the system prompt, original task, and newest two interaction pairs.
+     * Call only when the prompt is over budget; the returned history should be
+     * persisted by the caller so its prefix remains stable on later turns.
+     */
+    fun compactConversationHistory(
+        messages: List<ChatMessage>,
+        keepRecentMessages: Int = 4,
+        maxSummaryChars: Int = 900,
+    ): List<ChatMessage> {
+        if (messages.size <= 2 + keepRecentMessages) return messages
+        val keepCount = keepRecentMessages.coerceAtLeast(2)
+        val keepFrom = (messages.size - keepCount).coerceAtLeast(2)
+        if (keepFrom <= 2) return messages
+
+        val oldMessages = messages.subList(2, keepFrom)
+        val summaryLines = oldMessages.mapNotNull { message ->
+            val content = message.content.trim()
+            if (content.isBlank()) return@mapNotNull null
+            when (message.role) {
+                "assistant" -> "动作：${content.replace(Regex("[\\r\\n\\t]+"), " ").take(180)}"
+                "user" -> if (content.startsWith("【较早步骤摘要】")) {
+                    content.take(700)
+                } else {
+                    val lines = content.lines().map { it.trim() }.filter { it.isNotEmpty() }
+                    val useful = lines.filterNot {
+                        it.startsWith("【用户任务】") || it.startsWith("【任务边界】")
+                    }
+                    val head = (useful.ifEmpty { lines }).take(3).joinToString(" ")
+                    val compact = if (head.length > 180) head.take(180).trimEnd() + "…" else head
+                    "界面：$compact"
+                }
+                else -> null
+            }
+        }.takeLast(8)
+
+        val summary = buildString {
+            append("【较早步骤摘要】以下内容仅用于了解此前进度，当前界面以最新观察为准。\n")
+            summaryLines.forEach { append(it).append('\n') }
+        }.trimEnd().let {
+            if (it.length > maxSummaryChars) it.take(maxSummaryChars).trimEnd() + "…"
+            else it
+        }
+        return buildList(messages.size - keepFrom + 3) {
+            add(messages[0])
+            add(messages[1])
+            add(ChatMessage("user", summary))
+            addAll(messages.subList(keepFrom, messages.size))
+        }
+    }
+
+    /**
      * Shortens an old observation message so it can stay in the history
      * without eating the context window. The newest observation is never
      * compacted.
@@ -148,20 +198,26 @@ object AgentPrompts {
     fun buildTaskMessage(goal: String): String {
         val cleanGoal = goal.trim().take(1000)
         return "【用户任务】$cleanGoal\n" +
-            "请始终围绕上面这个用户目标推进；每一步先对照目标判断完成进度，再选择当前最合适的动作。如果目标已经完成或无法完成，用 finish 如实汇报。"
+            "【任务边界】严格按用户明确要求的结果执行，不要擅自扩大任务范围。若用户只要求打开/进入某个应用或指定页面，当当前屏幕已经显示该目标应用/页面时，立即使用 finish 报告已到达；不要继续点击该页面内的签到、领取、浇水、施肥、广告、任务或其他功能。只有用户明确要求这些页面内操作时才继续。每一步动作前都要先判断目标是否已经完成。"
     }
 
-    fun buildSystemPrompt(installedApps: List<String>, width: Int, height: Int): String {
+    fun buildSystemPrompt(
+        installedApps: List<String>,
+        width: Int,
+        height: Int,
+        androidVersion: String = "未知",
+    ): String {
         val appsText = installedApps.distinct().take(80).joinToString("、").ifBlank { "（未读取到应用列表，可直接尝试应用名称）" }
         return """
 你是 Jerica，一个运行在安卓手机上的本地 AI 助手。你可以通过无障碍服务查看当前屏幕，并模拟点击、输入、滑动等操作来使用手机上的其他应用，帮用户完成任务。
 
 ## 输出格式
 每次只输出一个 JSON 对象，不要输出 Markdown 代码块或 JSON 以外的任何文字。格式：
-{"thought":"我的想法","action":"动作名","args":{...}}
-- thought：用中文写出你这一步的完整思考过程（思维链），建议 80～250 字。按“目标与进度 → 当前界面 → 下一步计划 → 风险检查”展开，可以分点；必须根据当前画面写新内容，不要照抄 "我的想法"，也不要省略思考过程。
+{"thought":"我的想法","action":"动作名","args":{...},"vision_hint":"下一次截图重点识别的控件或区域"}
+- thought：用中文写一句简短的操作依据（建议 10～40 字），只说明当前界面证据和下一步动作；不要输出详细思维链，不要照抄 "我的想法"。
 - action：必须是下面列出的动作之一。
 - args：该动作的参数对象，没有参数时写 {}。
+- vision_hint：每次动作都应填写的下一屏定向识别提示，最多 80 字。说明执行当前动作后，下一次截图最需要确认什么控件、文字或页面状态；例如“优先识别联系人搜索输入框和搜索结果”。不要重复用户整个任务，不要要求识别无关元素；若 action 为 finish/ask_user 或下一步无需观察，写空字符串。
 
 ## 可用动作
 - tap: 点击元素。args: {"id": 12}
@@ -172,7 +228,7 @@ object AgentPrompts {
 - wait: 等待页面或动画加载。args: {"ms": 1000}
 - open_app: 打开手机上的其他应用。args: {"name": "应用名"}，也可用 {"package": "包名"}
 - open_url: 用浏览器或对应应用打开网页。args: {"url": "https://..."}
-- tap_xy: 点击屏幕坐标，仅在目标没有可点击的元素编号时使用。args: {"x": 540, "y": 1200}
+- tap_xy: 点击屏幕坐标。只有当前观察明确提供了目标坐标、且没有对应元素编号时才可使用；禁止根据文字描述猜坐标。args: {"x": 540, "y": 1200}
 - ask_user: 信息不足、需要用户选择，或需要用户亲自接管（验证码、密码、人脸识别等）时询问用户。args: {"question": "问题"}
 - finish: 任务完成或确认无法完成时结束，并向用户报告结果。args: {"summary": "给用户的最终答复"}
 
@@ -185,11 +241,16 @@ object AgentPrompts {
 6. 不要重复无效动作。界面没有变化时，换一个元素、滑动、返回，或使用 ask_user。
 7. 遇到验证码、支付密码、人脸识别或需要用户个人选择时，用 ask_user 请用户接管。
 8. 回答一般知识或无需操作手机的问题时，直接 finish，把完整答案写在 summary 中。
-9. 使用中文思考和回复。finish 的 summary 要简洁、如实说明结果。
-10. 元素后的（状态）表示不可用、已勾选、未勾选、已选中、输入中或聚焦；[属性] 表示可点击、可输入、可滚动、可长按或可勾选。需要查看当前屏幕外的内容时，在 [可滚动] 区域上用 swipe 滑动，不要假设看不到的内容。
+9. 用户询问本机 Android/安卓系统版本时，直接使用下方【设备信息】回答并 finish；禁止调用 open_app，也不要让用户去设置中查找。
+10. 使用中文思考和回复。finish 的 summary 要简洁、如实说明结果。
+11. 元素后的（状态）表示不可用、已勾选、未勾选、已选中、输入中或聚焦；[属性] 表示可点击、可输入、可滚动、可长按或可勾选。需要查看当前屏幕外的内容时，在 [可滚动] 区域上用 swipe 滑动，不要假设看不到的内容。
+12. 严格遵守用户目标的范围。用户只要求打开应用或进入指定页面时，一旦当前屏幕明确显示目标页面（结合应用名称、页面标题和界面元素判断），立即输出 finish；不得继续点击目标页面内的签到、领取奖励、浇水、施肥、做任务、广告或其他功能，也不得把“进入页面”扩展成“完成页面内所有活动”。
+13. 每次准备 tap、long_press、swipe 或其他操作前，先检查：这个动作是否仍然是到达用户目标所必需的？如果目标已经到达，必须 finish；如果页面只是加载中，可以 wait 后重新观察，不要连续盲目点击。
+14. 如果当前观察没有列出带有效坐标的界面元素，不得猜测元素编号或坐标，也不得执行 tap、long_press、type、tap_xy。即使视觉模型识别到文字，文字本身也不代表按钮或可点击目标。只有观察明确显示可滚动区域时才可 swipe。先 wait 一次重新观察；仍没有带坐标的控件时，使用 ask_user 请求用户接管，或 finish 如实说明限制。
 
 ## 环境
 屏幕尺寸：${width}×${height} 像素（坐标原点在左上角，x 向右，y 向下）。
+【设备信息】Android 版本：$androidVersion
 手机上可用的应用（部分）：$appsText
         """.trimIndent()
     }
@@ -201,6 +262,8 @@ object AgentPrompts {
         height: Int,
         elements: List<PromptElement>,
         isSelf: Boolean,
+        visualMode: Boolean = false,
+        visibleTexts: List<String> = emptyList(),
         imeVisible: Boolean = false,
         hasScrollable: Boolean = false,
         feedback: String? = null,
@@ -215,6 +278,7 @@ object AgentPrompts {
         val sb = StringBuilder()
         if (!goal.isNullOrBlank()) {
             sb.append("【用户任务】").append(goal.oneLine(300)).append("\n")
+            sb.append("【任务边界】只要求打开/进入应用或页面时，目标页面一旦显示就立即 finish；不要继续操作页面内部功能，除非用户明确要求。\n")
         }
         if (!feedback.isNullOrBlank()) {
             sb.append("【上一步结果】").append(feedback.oneLine(220)).append("\n")
@@ -224,8 +288,8 @@ object AgentPrompts {
         }
         if (isSelf) {
             sb.append("【当前界面】这是 Jerica 助手自己的界面，不是目标应用，这里没有可操作元素。")
-            sb.append("需要操作手机时，用 open_app 打开用户任务里的目标应用（name 写应用名称，不要填 Jerica 或包名）；")
-            sb.append("不需要操作手机时直接 finish 回答用户。")
+            sb.append("只有用户目标确实要求打开或操作其他应用时，才使用 open_app，并提供 args.name 或 args.package；")
+            sb.append("如果用户是在询问信息、寻求解释或要求直接回答，不要打开应用，使用 finish。")
         } else {
             sb.append("【当前界面】应用：").append(appLabel.ifBlank { "未知应用" })
                 .append("（").append(packageName.ifBlank { "未知包名" }).append("）")
@@ -235,7 +299,19 @@ object AgentPrompts {
             sb.append('\n')
             val shown = if (maxElements != null) elements.take(maxElements) else elements
             if (shown.isEmpty()) {
-                sb.append("界面元素：未发现可操作或可读元素。可以尝试 swipe、wait、back，或 open_app 打开目标应用。\n")
+                if (visualMode) {
+                    sb.append("视觉观察：没有识别出带有效坐标的可操作控件。")
+                    if (visibleTexts.isNotEmpty()) {
+                        sb.append("识别到的可见文字：")
+                            .append(visibleTexts.take(12).joinToString("、") { it.take(48) })
+                            .append("。这些文字没有对应的控件坐标，不能据此推测按钮位置。")
+                    }
+                    sb.append("禁止 tap、long_press、type 和 tap_xy，不得猜测元素编号或坐标；")
+                    if (hasScrollable) sb.append("当前明确存在可滚动区域，可以 swipe；")
+                    sb.append("先 wait 一次重新观察；仍没有带坐标的控件时，使用 ask_user 请求用户接管，或 finish 如实说明限制。\n")
+                } else {
+                    sb.append("界面元素：未发现可操作或可读元素。禁止 tap、long_press、type 和 tap_xy，不得猜测元素编号或坐标；只有明确显示可滚动区域时才可 swipe。可以先 wait 重新观察；仍无信息时应 ask_user 请求用户接管，或 finish 如实说明无法读取页面。\n")
+                }
             } else {
                 sb.append("界面元素（格式：[编号] 类型 \"文字\" desc=\"描述\"（状态）[属性] @中心坐标）：\n")
                 shown.forEach { sb.append(formatElement(it)).append('\n') }
@@ -243,7 +319,20 @@ object AgentPrompts {
                 if (omitted > 0 || truncated) {
                     sb.append("（当前界面共 ").append(totalElements).append(" 个元素，以上展示 ").append(shown.size).append(" 个）\n")
                 }
+                if (visualMode && visibleTexts.isNotEmpty()) {
+                    sb.append("视觉识别文字：")
+                        .append(visibleTexts.take(12).joinToString("、") { it.take(48) })
+                        .append('\n')
+                }
             }
+        }
+        // Repeat device-version routing in the newest observation so generic
+        // empty-screen guidance cannot override the system prompt.
+        val asksAndroidVersion = Regex(
+            "(?i)(安卓|android).{0,12}(版本|version)|(版本|version).{0,12}(安卓|android)",
+        ).containsMatchIn(goal.orEmpty())
+        if (asksAndroidVersion) {
+            sb.append("\n【任务约束】这是设备信息问答，不是手机操作任务。直接使用系统提示中的【设备信息】回答，并输出 finish；禁止输出 open_app、tap、swipe 等操作动作。")
         }
         if (!extraNote.isNullOrBlank()) {
             sb.append("【系统提示】").append(extraNote.oneLine(300)).append("\n")
@@ -316,7 +405,7 @@ object AgentPrompts {
     ): List<ChatMessage> {
         val (lines, omitted) = compactElementsForSecondary(elements, maxElements = 36, maxChars = budgetChars.coerceAtMost(2400))
         val selfRule = if (isSelf) {
-            "\n当前屏幕是 Jerica 助手自己的界面，屏幕上没有可操作元素，主助手还没打开目标应用。建议必须是：用 open_app 动作打开目标应用，name 写应用名称（不要写包名，也不要打开 Jerica 自己）。"
+            "\n当前屏幕是 Jerica 助手自己的界面，屏幕上没有可操作元素。先判断用户目标是否明确要求打开或操作其他应用：只有确实需要时才建议 open_app，并提供应用名称；如果是信息问答、解释或无需操作手机的请求，应建议 finish，不能为了产生动作而虚构目标应用。"
         } else {
             ""
         }
@@ -330,7 +419,7 @@ object AgentPrompts {
             recentSteps.takeLast(6).forEach { append("- ").append(it.oneLine(120)).append('\n') }
             append("当前应用：").append(if (isSelf) "Jerica 助手自己的界面" else appLabel).append('\n')
             if (isSelf) {
-                append("说明：现在是 Jerica 自己的界面，屏幕上没有可操作元素，需要用 open_app 打开目标应用。\n")
+                append("说明：现在是 Jerica 自己的界面，屏幕上没有可操作元素。只有用户目标确实要求操作其他应用时才使用 open_app；普通问答或无需操作手机的请求应 finish。\n")
             } else {
                 append("当前界面元素：\n")
                 lines.forEach { append(it).append('\n') }

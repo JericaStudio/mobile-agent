@@ -43,21 +43,28 @@ enum class ModelRole(
 ) {
     PRIMARY("primary", "主模型", "负责任务规划与每一步操作决策"),
     SECONDARY("secondary", "副模型", "负责屏幕元素筛选、结果验收与卡点分析"),
+    VISION("vision", "视觉模型", "通过截图识别手机屏幕"),
+    VISION_PROJECTOR("vision_mmproj", "视觉投影模型", "Qwen3-VL 的 mmproj 图像编码文件"),
 }
 
 fun AppSettings.pathFor(role: ModelRole): String? = when (role) {
     ModelRole.PRIMARY -> primaryModelPath
     ModelRole.SECONDARY -> secondaryModelPath
+    ModelRole.VISION -> visionModelPath
+    ModelRole.VISION_PROJECTOR -> visionMmprojPath
 }
 
 fun AppSettings.nameFor(role: ModelRole): String? = when (role) {
     ModelRole.PRIMARY -> primaryModelName
     ModelRole.SECONDARY -> secondaryModelName
+    ModelRole.VISION -> visionModelName
+    ModelRole.VISION_PROJECTOR -> visionMmprojName
 }
 
 fun AppSettings.contextFor(role: ModelRole): Int = when (role) {
     ModelRole.PRIMARY -> primaryContext
     ModelRole.SECONDARY -> secondaryContext
+    ModelRole.VISION, ModelRole.VISION_PROJECTOR -> 4096
 }
 
 sealed interface ModelStatus {
@@ -69,6 +76,7 @@ sealed interface ModelStatus {
         val nCtx: Int,
         val threads: Int,
         val loadedAt: Long,
+        val gpuEnabled: Boolean = false,
     ) : ModelStatus
 
     data class Failed(val file: File?, val message: String) : ModelStatus
@@ -172,6 +180,7 @@ class LlamaEngine(
     private var loadedPath: String? = null
     private var loadedContext: Int = 0
     private var loadedThreads: Int = 0
+    private var loadedGpuRequested: Boolean = false
 
     private val _status = MutableStateFlow<ModelStatus>(ModelStatus.NotConfigured)
     val status: StateFlow<ModelStatus> = _status.asStateFlow()
@@ -182,9 +191,9 @@ class LlamaEngine(
     init {
         scope.launch {
             settingsStore.settings
-                .map { Triple(it.pathFor(role), it.contextFor(role), it.threads) }
+                .map { it.pathFor(role) to Triple(it.contextFor(role), it.threads, it.gpuAcceleration) }
                 .distinctUntilChanged()
-                .collect { (path, _, _) -> refreshConfiguration(path) }
+                .collect { (path, _) -> refreshConfiguration(path) }
         }
     }
 
@@ -200,7 +209,8 @@ class LlamaEngine(
                 val configChanged = file == null ||
                     loadedPath != file.absolutePath ||
                     loadedContext != s.contextFor(role) ||
-                    loadedThreads != autoThreads(s.threads)
+                    loadedThreads != autoThreads(s.threads) ||
+                    loadedGpuRequested != s.gpuAcceleration
                 if (configChanged) {
                     freeHandleLocked()
                 }
@@ -217,6 +227,7 @@ class LlamaEngine(
         loadedPath = null
         loadedContext = 0
         loadedThreads = 0
+        loadedGpuRequested = false
         if (old != 0L) {
             withContext(Dispatchers.IO) {
                 runCatching { LlamaNative.nativeFree(old) }
@@ -236,7 +247,10 @@ class LlamaEngine(
 
         val nCtx = settings.contextFor(role).coerceIn(1024, 16384)
         val threads = autoThreads(settings.threads)
-        if (handle != 0L && loadedPath == file.absolutePath && loadedContext == nCtx && loadedThreads == threads) {
+        val gpuRequested = settings.gpuAcceleration
+        if (handle != 0L && loadedPath == file.absolutePath && loadedContext == nCtx &&
+            loadedThreads == threads && loadedGpuRequested == gpuRequested
+        ) {
             return handle
         }
         if (handle != 0L) freeHandleLocked()
@@ -245,6 +259,10 @@ class LlamaEngine(
         try {
             LlamaRuntime.ensureBackend()
             val batch = if (nCtx >= 2048) 512 else 256
+            val gpuLayers = if (gpuRequested && LlamaNative.nativeGpuAvailable()) -1 else 0
+            if (gpuRequested && gpuLayers == 0) {
+                android.util.Log.w("JericaLlama", "GPU acceleration requested, but no GPU backend device is available; loading on CPU")
+            }
             // The native load cannot be interrupted, and returning from
             // withContext re-checks the caller's cancellation. Register the
             // loaded handle inside the non-cancellable block: if the user
@@ -252,24 +270,46 @@ class LlamaEngine(
             // yet the model stays loaded and Ready for the next task instead of
             // leaking a native session that nobody can free.
             val loaded = withContext(Dispatchers.IO + NonCancellable) {
-                val h = LlamaNative.nativeLoadModel(
-                    path = file.absolutePath,
-                    nCtx = nCtx,
-                    nThreads = threads,
-                    nBatch = batch,
-                    useMmap = true,
-                    useMlock = false,
-                )
+                var effectiveGpuLayers = gpuLayers
+                val h = try {
+                    LlamaNative.nativeLoadModel(
+                        path = file.absolutePath,
+                        nCtx = nCtx,
+                        nThreads = threads,
+                        nBatch = batch,
+                        nGpuLayers = effectiveGpuLayers,
+                        useMmap = true,
+                        useMlock = false,
+                    )
+                } catch (gpuError: Throwable) {
+                    if (effectiveGpuLayers == 0) throw gpuError
+                    android.util.Log.w(
+                        "JericaLlama",
+                        "GPU model load failed; retrying on CPU: ${gpuError.message}",
+                    )
+                    effectiveGpuLayers = 0
+                    LlamaNative.nativeLoadModel(
+                        path = file.absolutePath,
+                        nCtx = nCtx,
+                        nThreads = threads,
+                        nBatch = batch,
+                        nGpuLayers = 0,
+                        useMmap = true,
+                        useMlock = false,
+                    )
+                }
                 if (h != 0L) {
                     handle = h
                     loadedPath = file.absolutePath
                     loadedContext = nCtx
                     loadedThreads = threads
+                    loadedGpuRequested = gpuRequested
                     _status.value = ModelStatus.Ready(
                         file = file,
                         nCtx = nCtx,
                         threads = threads,
                         loadedAt = System.currentTimeMillis(),
+                        gpuEnabled = effectiveGpuLayers != 0,
                     )
                 }
                 h
@@ -330,13 +370,10 @@ class LlamaEngine(
         val h = ensureLoadedLocked()
         val nCtx = LlamaNative.nativeContextSize(h)
         val prompt = buildPromptLocked(h, messages)
-        val promptTokens = LlamaNative.nativeTokenCount(h, prompt, false, true)
-        if (promptTokens >= nCtx) {
-            throw ModelException(
-                "${role.displayName}提示词过长（$promptTokens tokens），已达到上下文上限 $nCtx。请缩短对话或提高上下文长度。",
-            )
-        }
-        val effectiveMax = config.maxTokens.coerceAtLeast(1).coerceAtMost(nCtx - promptTokens)
+        // nativeGenerate tokenizes the prompt itself; avoid tokenizing it a second
+        // time here. The native layer enforces the context limit and exposes the
+        // actual token count after generation for stats.
+        val effectiveMax = config.maxTokens.coerceAtLeast(1).coerceAtMost(nCtx - 1)
         val seed = if (config.seed >= 0) config.seed else Random.nextInt(0, Int.MAX_VALUE)
         var emittedTokens = 0
         var firstTokenAt = -1L
@@ -360,6 +397,7 @@ class LlamaEngine(
             )
         }
         val duration = (SystemClock.elapsedRealtime() - start).coerceAtLeast(1L)
+        val promptTokens = LlamaNative.nativeLastPromptTokenCount(h)
         val prefillMs = if (firstTokenAt >= 0L) (firstTokenAt - start).coerceIn(0L, duration) else duration
         val result = GenerationResult(
             text = text,
@@ -398,6 +436,7 @@ class ModelManager(
     private val appContext = context.applicationContext
     val primary = LlamaEngine(ModelRole.PRIMARY, settingsStore, scope)
     val secondary = LlamaEngine(ModelRole.SECONDARY, settingsStore, scope)
+    val vision = VisionEngine()
 
     private val _importState = MutableStateFlow<ModelImportState>(ModelImportState.Idle)
     val importState: StateFlow<ModelImportState> = _importState.asStateFlow()
@@ -411,11 +450,14 @@ class ModelManager(
     fun engine(role: ModelRole): LlamaEngine = when (role) {
         ModelRole.PRIMARY -> primary
         ModelRole.SECONDARY -> secondary
+        ModelRole.VISION, ModelRole.VISION_PROJECTOR ->
+            throw IllegalArgumentException("${role.displayName} 不使用文本模型引擎")
     }
 
     fun cancelAll() {
         primary.cancel()
         secondary.cancel()
+        vision.cancel()
     }
 
     fun clearImportError() {
@@ -566,13 +608,13 @@ class ModelManager(
             // A partial file can only be resumed for the exact same remote file.
             if (part.isFile) {
                 val owner = runCatching { meta.readText() }.getOrNull()
-                if (owner != url || part.length() > option.sizeBytes) {
+                if (owner != url || option.sizeBytes > 0L && part.length() > option.sizeBytes) {
                     part.delete()
                     meta.delete()
                 }
             }
             val have = if (part.isFile) part.length() else 0L
-            val remaining = (option.sizeBytes - have).coerceAtLeast(0L)
+            val remaining = if (option.sizeBytes > 0L) (option.sizeBytes - have).coerceAtLeast(0L) else (1_500_000_000L - have).coerceAtLeast(0L)
             if (dir.usableSpace < remaining + RESERVE_BYTES) {
                 throw IOException("存储空间不足，还需要约 ${formatSize(remaining + RESERVE_BYTES)} 可用空间")
             }
@@ -581,7 +623,7 @@ class ModelManager(
                 role, option.fileName, have, option.sizeBytes, TransferSource.MIRROR, 0L,
             )
 
-            val copied = if (have >= option.sizeBytes) {
+            val copied = if (option.sizeBytes > 0L && have >= option.sizeBytes) {
                 // The full file was already fetched by an earlier run that was
                 // interrupted while installing it: no network needed.
                 have
@@ -592,11 +634,12 @@ class ModelManager(
                     )
                 }
             }
-            if (copied != option.sizeBytes) {
+            if (option.sizeBytes > 0L && copied != option.sizeBytes) {
                 throw IOException(
                     "下载不完整（${formatSize(copied)} / ${formatSize(option.sizeBytes)}），已下载部分已保留，可继续下载",
                 )
             }
+            if (copied <= 1024L) throw IOException("下载文件为空或不完整")
             if (!hasGgufHeader(part)) {
                 part.delete()
                 meta.delete()
@@ -758,7 +801,8 @@ class ModelManager(
     /** Releases any loaded copy of the role, swaps [source] into [target] and persists the setting. */
     private suspend fun installModel(role: ModelRole, source: File, target: File, displayName: String) {
         // Release the memory-mapped file before replacing it.
-        engine(role).unload()
+        if (role == ModelRole.PRIMARY || role == ModelRole.SECONDARY) engine(role).unload()
+        else vision.unload()
         if (target.exists() && !target.delete()) {
             // On Linux an mmap-backed file can still be replaced atomically, so try a move anyway.
         }
@@ -775,6 +819,8 @@ class ModelManager(
             when (role) {
                 ModelRole.PRIMARY -> s.copy(primaryModelPath = target.absolutePath, primaryModelName = displayName)
                 ModelRole.SECONDARY -> s.copy(secondaryModelPath = target.absolutePath, secondaryModelName = displayName)
+                ModelRole.VISION -> s.copy(visionModelPath = target.absolutePath, visionModelName = displayName)
+                ModelRole.VISION_PROJECTOR -> s.copy(visionMmprojPath = target.absolutePath, visionMmprojName = displayName)
             }
         }
     }

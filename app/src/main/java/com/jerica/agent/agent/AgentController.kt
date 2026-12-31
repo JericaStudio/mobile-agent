@@ -4,6 +4,7 @@ import android.accessibilityservice.AccessibilityService
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.SystemClock
 import android.util.Log
 import com.jerica.agent.MainActivity
@@ -85,6 +86,7 @@ class AgentController(
             return
         }
         val settings = settingsStore.settings.value
+        Log.i(TAG, "task_start goalChars=${goal.length} maxSteps=${settings.maxSteps} visual=${settings.visualModeEnabled} gpu=${settings.gpuAcceleration}")
         if (!AgentAccessibilityService.connected.value || AgentAccessibilityService.instance == null) {
             notice(
                 "尚未开启无障碍服务",
@@ -256,14 +258,40 @@ class AgentController(
         // Load the primary model before the first observation so the user sees
         // why the first step can take a few seconds.
         updateLive { it.copy(phase = AgentPhase.THINKING, headline = "正在加载主模型（首次加载需要几秒）…", streaming = "") }
+        val modelLoadStart = SystemClock.elapsedRealtime()
         models.primary.ensureLoaded()
+        Log.i(TAG, "model_ready role=primary elapsedMs=${SystemClock.elapsedRealtime() - modelLoadStart}")
+        val initialSettings = settingsStore.settings.value
+        val visualMode = initialSettings.visualModeEnabled
+        if (visualMode) {
+            val visionPath = initialSettings.visionModelPath
+                ?: throw ModelException("视觉模式已开启，但尚未导入 Qwen3-VL-2B 视觉模型")
+            val mmprojPath = initialSettings.visionMmprojPath
+                ?: throw ModelException("视觉模式已开启，但尚未导入配套 mmproj 文件")
+            updateLive { it.copy(phase = AgentPhase.OBSERVING, headline = "正在加载视觉模型和 mmproj…") }
+            val visionLoadStart = SystemClock.elapsedRealtime()
+            models.vision.load(
+                modelPath = visionPath,
+                mmprojPath = mmprojPath,
+                nCtx = 4096,
+                nThreads = if (initialSettings.threads > 0) initialSettings.threads else 4,
+                nBatch = 512,
+                useGpu = initialSettings.gpuAcceleration,
+            )
+            Log.i(TAG, "model_ready role=vision elapsedMs=${SystemClock.elapsedRealtime() - visionLoadStart}")
+        }
 
         val dm = service.resources.displayMetrics
-        val installed = withContext(Dispatchers.Default) { apps.promptLabels(70) }
+        val installed = withContext(Dispatchers.Default) { apps.promptLabels(32) }
         conversation.add(
             ChatMessage(
                 "system",
-                AgentPrompts.buildSystemPrompt(installed, dm.widthPixels.coerceAtLeast(1), dm.heightPixels.coerceAtLeast(1)),
+                AgentPrompts.buildSystemPrompt(
+                    installed,
+                    dm.widthPixels.coerceAtLeast(1),
+                    dm.heightPixels.coerceAtLeast(1),
+                    androidVersion = "${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})",
+                ),
             ),
         )
         // The very first user turn carries the actual task goal. It sits right
@@ -273,14 +301,18 @@ class AgentController(
 
         var step = 0
         var parseFailures = 0
+        var invalidTargetStreak = 0
+        var lastInvalidTargetActionKey: String? = null
         var finishRejections = 0
         var unchangedStreak = 0
         var reflectUsed = false
         var lastActionKey: String? = null
         var pendingFeedback: String? = null
+        var visionHint: String? = null
         var secondaryNote: String? = null
         var systemNote: String? = null
         var secondaryBlocked = false
+        var emptyScreenReflectedPackage: String? = null
         val recentSteps = ArrayList<String>()
 
         while (isActive) {
@@ -300,10 +332,54 @@ class AgentController(
                     secondaryActivity = null,
                 )
             }
-            val snapshot = service.captureScreen()
             val settings = settingsStore.settings.value
+            val observeStart = SystemClock.elapsedRealtime()
+            val snapshot = captureObservation(service, visualMode, goal, visionHint)
+            Log.i(
+                TAG,
+                "screen_observed step=$step mode=${if (snapshot.visualMode) "screenshot" else "accessibility"} " +
+                    "app=${snapshot.appLabel} elements=${snapshot.elements.size} texts=${snapshot.visibleTexts.size} " +
+                    "elapsedMs=${SystemClock.elapsedRealtime() - observeStart}",
+            )
             var secondaryUsable = settings.secondaryEnabled &&
                 !settings.secondaryModelPath.isNullOrBlank() && !secondaryBlocked
+
+            if (snapshot.elements.isNotEmpty() || snapshot.visibleTexts.isNotEmpty()) {
+                emptyScreenReflectedPackage = null
+            } else if (!snapshot.isSelf && secondaryUsable &&
+                emptyScreenReflectedPackage != snapshot.packageName
+            ) {
+                emptyScreenReflectedPackage = snapshot.packageName
+                updateLive { it.copy(phase = AgentPhase.REFLECTING, headline = "页面没有可读取内容，副模型正在诊断…") }
+                val advice = withContext(Dispatchers.Default) {
+                    secondary.reflect(
+                        goal,
+                        recentSteps + "第 $step 步：当前应用页面没有可读取的无障碍元素或文字，无法可靠判断操作目标",
+                        snapshot.appLabel,
+                        snapshot.elements,
+                        isSelf = snapshot.isSelf,
+                    )
+                }
+                val err = secondary.consumeError()
+                if (err != null) {
+                    secondaryBlocked = true
+                    secondaryUsable = false
+                    notice("副模型暂时不可用", "$err。本次任务将只使用主模型继续。", ok = false)
+                }
+                if (!advice.isNullOrBlank()) {
+                    secondaryNote = "当前页面没有可读取的元素或文字。副模型建议：$advice"
+                    timeline.add(
+                        TimelineItem(
+                            kind = TimelineKind.NOTICE,
+                            title = "页面观察异常：副模型诊断",
+                            body = advice,
+                            meta = "应用：${snapshot.appLabel}（${snapshot.packageName}）",
+                            ok = false,
+                            step = step,
+                        ),
+                    )
+                }
+            }
 
             var elementsForPrompt = snapshot.elements
             var distillNote: String? = null
@@ -313,7 +389,7 @@ class AgentController(
             systemNote = null
 
             // --- 2. Secondary model distills crowded screens ----------------
-            if (secondaryUsable && snapshot.elements.size > DISTILL_THRESHOLD) {
+            if (secondaryUsable && snapshot.elements.size > elementLimitFor(settings.primaryContext)) {
                 updateLive { it.copy(phase = AgentPhase.DISTILLING, headline = "副模型正在筛选界面元素…") }
                 val distilled = withContext(Dispatchers.Default) {
                     secondary.distill(goal, snapshot.appLabel, snapshot.elements)
@@ -353,12 +429,19 @@ class AgentController(
                 height = snapshot.height,
                 elements = elementsForPrompt,
                 isSelf = snapshot.isSelf,
+                visualMode = snapshot.visualMode,
+                visibleTexts = snapshot.visibleTexts,
                 imeVisible = snapshot.imeVisible,
                 hasScrollable = snapshot.hasScrollable,
                 feedback = pendingFeedback,
                 secondaryNote = listOfNotNull(obsSecondaryNote, distillNote?.let { "副模型已筛选界面：$it" })
                     .joinToString("；").takeIf { it.isNotBlank() },
-                extraNote = obsSystemNote,
+                extraNote = listOfNotNull(
+                    obsSystemNote,
+                    if (snapshot.visualMode) {
+                        "截图识别摘要：${snapshot.visualSummary}。当前屏幕内容来自截图视觉识别，元素坐标已换算为设备原始屏幕像素坐标。"
+                    } else null,
+                ).joinToString("；").takeIf { it.isNotBlank() },
                 totalElements = snapshot.elements.size,
                 truncated = snapshot.truncated || elementsForPrompt.size < snapshot.elements.size,
                 goal = goal,
@@ -381,6 +464,11 @@ class AgentController(
             val parsed = ActionParser.parse(raw)
             if (parsed is ActionParseResult.Failure) {
                 parseFailures++
+                Log.w(
+                    TAG,
+                    "action_parse_failed attempt=$parseFailures step=$step reason=${parsed.reason} " +
+                        "rawChars=${raw.length} rawSnippet=${(parsed.rawSnippet ?: raw).replace(Regex("\\s+"), " ").take(240)}",
+                )
                 conversation.add(ChatMessage("assistant", raw.trim().take(1200)))
                 timeline.add(
                     TimelineItem(
@@ -400,23 +488,51 @@ class AgentController(
                     )
                     return
                 }
-                pendingFeedback = "你上一条输出无法解析为动作（${parsed.reason}）。请只输出一个 JSON 对象，例如 " +
-                    "{\"thought\":\"简短想法\",\"action\":\"tap\",\"args\":{\"id\":3}}，不要输出 Markdown 或 JSON 以外的任何文字。"
+                if (secondaryUsable && parseFailures == 1) {
+                    updateLive { it.copy(phase = AgentPhase.REFLECTING, headline = "主模型输出异常，副模型正在诊断…") }
+                    val advice = withContext(Dispatchers.Default) {
+                        secondary.reflect(
+                            goal,
+                            recentSteps + "第 $step 步：主模型输出无法解析（${parsed.reason}）",
+                            snapshot.appLabel,
+                            snapshot.elements,
+                            isSelf = snapshot.isSelf,
+                        )
+                    }
+                    val err = secondary.consumeError()
+                    if (err != null) {
+                        secondaryBlocked = true
+                        secondaryUsable = false
+                        notice("副模型暂时不可用", "$err。本次任务将只使用主模型继续。", ok = false)
+                    }
+                    if (!advice.isNullOrBlank()) {
+                        pendingFeedback = "副模型诊断建议：$advice。请重新判断原始任务并输出合法 JSON。"
+                    }
+                }
+                if (pendingFeedback == null) {
+                    pendingFeedback =
+                        "你上一条输出无法解析为动作（${parsed.reason}）。请根据用户原始目标重新判断是否需要操作手机；" +
+                        "只有用户明确要求打开某个具体应用时才能使用 open_app，并且 args.name 或 args.package 至少一个非空。" +
+                        "如果这是信息问答或解释请求，请直接使用 finish 回答，不要为了执行工具而虚构应用。"
+                }
                 continue
             }
             parseFailures = 0
             val action = (parsed as ActionParseResult.Success).action
+            // The primary model chooses what the next screenshot should focus on.
+            visionHint = action.visionHint
             Log.d(
                 TAG,
-                "step=$step action=${action.type.wire} thoughtChars=${action.thought.length} " +
-                    "thoughtLines=${action.thought.count { it == '\n' } + 1}",
+                "action_decision step=$step action=${action.type.wire} args=${action.args} " +
+                    "thought=\"${action.thought.replace(Regex("\\s+"), " ").take(160)}\" " +
+                    "screen=${snapshot.appLabel} package=${snapshot.packageName} elements=${snapshot.elements.size}",
             )
             val args = action.args
 
             // --- 5. ask_user: pause until the human replies ------------------
             if (action.type == ActionType.ASK_USER) {
                 val question = args.rawString("question")?.trim().orEmpty().ifBlank { "请告诉 Jerica 下一步该怎么做？" }
-                conversation.add(ChatMessage("assistant", action.canonicalJson))
+                conversation.add(ChatMessage("assistant", raw.trim().take(1200)))
                 val qid = ++requestSeq
                 timeline.add(
                     TimelineItem(
@@ -458,14 +574,25 @@ class AgentController(
                 val summary = args.rawString("summary")?.trim().orEmpty().ifBlank {
                     action.thought.ifBlank { "任务已结束。" }
                 }
-                conversation.add(ChatMessage("assistant", action.canonicalJson))
+                conversation.add(ChatMessage("assistant", raw.trim().take(1200)))
 
                 var verifyNote: String? = null
                 var rejectedBySecondary = false
                 var rejectReason = ""
 
-                if (secondaryUsable) {
+                val shouldVerify = shouldVerifyFinish(
+                    summary = summary,
+                    appLabel = snapshot.appLabel,
+                    elements = snapshot.elements,
+                    visibleTexts = snapshot.visibleTexts,
+                    previousRejections = finishRejections,
+                )
+                if (secondaryUsable && shouldVerify) {
                     updateLive { it.copy(phase = AgentPhase.VERIFYING, headline = "副模型正在核验任务结果…", streaming = "") }
+                } else if (secondaryUsable) {
+                    Log.d(TAG, "secondary_verify_skipped step=$step reason=screen_evidence_matches_summary")
+                }
+                if (secondaryUsable && shouldVerify) {
                     val verification = withContext(Dispatchers.Default) {
                         secondary.verify(goal, summary, snapshot.appLabel, snapshot.elements)
                     }
@@ -525,6 +652,7 @@ class AgentController(
                         tokensPerSecond = it.tokensPerSecond,
                     )
                 }
+                Log.i(TAG, "task_finished step=$step verified=${verifyNote != null}")
                 AgentForegroundService.stop(appContext)
                 return
             }
@@ -534,7 +662,7 @@ class AgentController(
             // it again cannot change the screen, so intercept it and make the
             // failure explicit instead of burning the remaining step budget.
             if (lastActionKey != null && action.actionKey == lastActionKey) {
-                conversation.add(ChatMessage("assistant", action.canonicalJson))
+                conversation.add(ChatMessage("assistant", raw.trim().take(1200)))
                 timeline.add(
                     TimelineItem(
                         kind = TimelineKind.STEP,
@@ -548,6 +676,28 @@ class AgentController(
                 )
                 pendingFeedback = "系统拦截：你刚才已经执行过完全相同的动作「${action.summary}」，界面没有发生任何变化，再执行一次也没有用。" +
                     "不要重复它。请根据【当前界面】换一个不同的动作或不同的参数。"
+                if (secondaryUsable && !reflectUsed) {
+                    reflectUsed = true
+                    updateLive { it.copy(phase = AgentPhase.REFLECTING, headline = "检测到重复动作，副模型正在诊断…") }
+                    val advice = withContext(Dispatchers.Default) {
+                        secondary.reflect(
+                            goal,
+                            recentSteps + "第 $step 步：重复动作「${action.summary}」已被系统拦截",
+                            snapshot.appLabel,
+                            snapshot.elements,
+                            isSelf = snapshot.isSelf,
+                        )
+                    }
+                    val err = secondary.consumeError()
+                    if (err != null) {
+                        secondaryBlocked = true
+                        secondaryUsable = false
+                        notice("副模型暂时不可用", "$err。本次任务将只使用主模型继续。", ok = false)
+                    }
+                    if (!advice.isNullOrBlank()) {
+                        pendingFeedback += " 副模型诊断建议：$advice"
+                    }
+                }
                 systemNote = "上一条动作「${action.summary}」被系统拦截了。必须换一种做法：换一个应用名称、换一个元素编号，或改用其他动作。"
                 continue
             }
@@ -558,9 +708,18 @@ class AgentController(
                 else -> null
             }
             val target: PromptElement? = targetId?.let { id -> snapshot.elements.firstOrNull { it.id == id } }
+            val targetRole = target?.role ?: "none"
+            val targetCenter = target?.let { "${it.cx},${it.cy}" } ?: "none"
+            val targetClickable = target?.clickable ?: false
+            val targetEnabled = target?.enabled ?: false
+            Log.d(
+                TAG,
+                "action_target step=$step targetId=${target?.id ?: -1} role=$targetRole " +
+                    "center=$targetCenter clickable=$targetClickable enabled=$targetEnabled",
+            )
 
             if (snapshot.isSelf && action.type in SELF_BLOCKED_ACTIONS) {
-                conversation.add(ChatMessage("assistant", action.canonicalJson))
+                conversation.add(ChatMessage("assistant", raw.trim().take(1200)))
                 val fb = "当前界面是 Jerica 自己的界面，不能在这里执行「${action.type.wire}」。" +
                     "需要操作手机时请用 open_app 打开目标应用，args 的 name 填应用名称；不需要操作手机时直接 finish 回答用户。"
                 timeline.add(
@@ -578,18 +737,92 @@ class AgentController(
                 continue
             }
 
-            if (targetId != null && target == null) {
+            val targetRequired = action.type in setOf(ActionType.TAP, ActionType.LONG_PRESS, ActionType.TYPE)
+            if (targetRequired && (targetId == null || target == null)) {
+                invalidTargetStreak++
+                val repeatedInvalidTarget = lastInvalidTargetActionKey == action.actionKey
+                lastInvalidTargetActionKey = action.actionKey
                 val available = if (snapshot.elements.isEmpty()) {
                     "当前界面没有任何可操作元素"
                 } else {
                     "当前可用编号为 ${snapshot.elements.first().id}–${snapshot.elements.last().id}（共 ${snapshot.elements.size} 个）"
                 }
-                val fb = "元素编号 [$targetId] 不存在，$available。请只使用【当前界面】中列出的编号。"
-                conversation.add(ChatMessage("assistant", action.canonicalJson))
+                val targetDescription = targetId?.let { "元素编号 [$it] 不存在" } ?: "动作缺少有效元素编号"
+                val fb = "$targetDescription，$available。当前屏幕没有可验证的操作目标，禁止猜测编号或改用坐标盲点；请先 wait 重新观察，若仍无界面信息则 ask_user 请求用户接管，或 finish 说明无法读取页面。"
+                Log.w(
+                    TAG,
+                    "invalid_target step=$step id=$targetId streak=$invalidTargetStreak " +
+                        "repeated=$repeatedInvalidTarget visual=${snapshot.visualMode} elements=${snapshot.elements.size}",
+                )
+                conversation.add(ChatMessage("assistant", raw.trim().take(1200)))
                 timeline.add(
                     TimelineItem(
                         kind = TimelineKind.STEP,
                         title = "步骤 $step · ${action.summary}",
+                        body = action.thought.ifBlank { "（主模型没有写下想法）" },
+                        meta = "未执行：$fb",
+                        ok = false,
+                        step = step,
+                        action = action.type.wire,
+                    ),
+                )
+                if (repeatedInvalidTarget ||
+                    (snapshot.visualMode && snapshot.elements.isEmpty()) ||
+                    invalidTargetStreak >= MAX_INVALID_TARGET_STREAK
+                ) {
+                    val reason = when {
+                        snapshot.visualMode && snapshot.elements.isEmpty() ->
+                            "视觉识别没有返回带坐标的控件，文字描述不能作为点击坐标。"
+                        repeatedInvalidTarget ->
+                            "模型重复提出相同的无效目标 [$targetId]。"
+                        else ->
+                            "连续 $invalidTargetStreak 次收到不存在的界面元素编号。"
+                    }
+                    finishWithError(
+                        "操作目标无法定位",
+                        "$reason 已停止任务，避免盲目操作和重复消耗推理时间。当前应用：${snapshot.appLabel}（${snapshot.packageName}）。请确认页面可见，并重试；如果是视觉模式，请确保视觉模型能识别出带坐标的控件。",
+                        step,
+                    )
+                    return
+                }
+                if (secondaryUsable && invalidTargetStreak == 1) {
+                    updateLive { it.copy(phase = AgentPhase.REFLECTING, headline = "操作目标无效，副模型正在诊断…") }
+                    val advice = withContext(Dispatchers.Default) {
+                        secondary.reflect(
+                            goal,
+                            recentSteps + "第 $step 步：目标元素无效（$targetDescription；$available）",
+                            snapshot.appLabel,
+                            snapshot.elements,
+                            isSelf = snapshot.isSelf,
+                        )
+                    }
+                    val err = secondary.consumeError()
+                    if (err != null) {
+                        secondaryBlocked = true
+                        secondaryUsable = false
+                        notice("副模型暂时不可用", "$err。本次任务将只使用主模型继续。", ok = false)
+                    }
+                    if (!advice.isNullOrBlank()) {
+                        pendingFeedback = "$fb 副模型诊断建议：$advice"
+                    }
+                }
+                if (pendingFeedback == null || invalidTargetStreak > 1) pendingFeedback = fb
+                continue
+            } else if (targetRequired) {
+                invalidTargetStreak = 0
+                lastInvalidTargetActionKey = null
+            }
+
+            if (action.type == ActionType.TAP_XY &&
+                snapshot.elements.none { it.clickable && it.enabled }
+            ) {
+                val fb = "当前屏幕没有识别到带有效坐标的可点击控件；可见文字不能作为点击坐标依据，系统已拦截。请 wait 后重新观察；如果仍无法识别，请 ask_user 请求用户接管或 finish 说明无法读取页面。"
+                Log.w(TAG, "blind_coordinate_tap_blocked step=$step package=${snapshot.packageName} visual=${snapshot.visualMode} elements=${snapshot.elements.size}")
+                conversation.add(ChatMessage("assistant", raw.trim().take(1200)))
+                timeline.add(
+                    TimelineItem(
+                        kind = TimelineKind.STEP,
+                        title = "步骤 $step · 坐标点击",
                         body = action.thought.ifBlank { "（主模型没有写下想法）" },
                         meta = "未执行：$fb",
                         ok = false,
@@ -626,7 +859,7 @@ class AgentController(
                     action = action.type.wire,
                 ),
             )
-            conversation.add(ChatMessage("assistant", action.canonicalJson))
+            conversation.add(ChatMessage("assistant", raw.trim().take(1200)))
 
             if (risk != null) {
                 val detail = buildString {
@@ -672,7 +905,13 @@ class AgentController(
             }
 
             // --- 9. Execute ---------------------------------------------------
+            val actionStart = SystemClock.elapsedRealtime()
             val result = executeAction(service, snapshot, action, target)
+            Log.i(
+                TAG,
+                "action_result step=$step action=${action.type.wire} ok=${result.ok} " +
+                    "elapsedMs=${SystemClock.elapsedRealtime() - actionStart}",
+            )
             timeline.update(stepCard.id) {
                 it.copy(ok = result.ok, meta = "参数：${action.args}\n结果：${result.message}")
             }
@@ -689,8 +928,15 @@ class AgentController(
 
             // --- 10. Let the UI settle, then track stuck states ----------------
             updateLive { it.copy(phase = AgentPhase.OBSERVING, headline = "正在确认操作后的界面…") }
-            val after = awaitScreenStable(service, settings.stepDelayMs)
+            val settleDelayMs = observationDelayFor(action.type, settings.stepDelayMs)
+            val after = awaitScreenStable(service, settleDelayMs, snapshot)
             val changed = after.signature() != snapshot.signature()
+            Log.d(
+                TAG,
+                "action_observed step=$step action=${action.type.wire} resultOk=${result.ok} " +
+                    "before=${snapshot.appLabel}/${snapshot.packageName} beforeElements=${snapshot.elements.size} " +
+                    "after=${after.appLabel}/${after.packageName} afterElements=${after.elements.size} changed=$changed",
+            )
             if (changed) {
                 unchangedStreak = 0
                 reflectUsed = false
@@ -746,7 +992,7 @@ class AgentController(
     // Primary model generation & context fitting
     // ---------------------------------------------------------------------
 
-    private suspend fun generatePrimary(history: List<ChatMessage>): String {
+    private suspend fun generatePrimary(history: MutableList<ChatMessage>): String {
         val engine = models.primary
         val nCtx = engine.contextSize()
         val replyTokens = AgentPrompts.primaryReplyTokens(nCtx)
@@ -778,6 +1024,13 @@ class AgentController(
                 }
             },
         )
+        val decodeMs = (result.durationMs - result.firstTokenMs).coerceAtLeast(0L)
+        Log.d(
+            TAG,
+            "primary generation promptTokens=${result.promptTokens} generatedTokens=${result.generatedTokens} " +
+                "prefillMs=${result.firstTokenMs} decodeMs=$decodeMs totalMs=${result.durationMs} " +
+                "tokensPerSecond=${"%.2f".format(java.util.Locale.US, result.tokensPerSecond)}",
+        )
         _live.update {
             it.copy(streaming = "", tokensPerSecond = result.tokensPerSecond.takeIf { v -> v > 0.0 } ?: it.tokensPerSecond)
         }
@@ -785,65 +1038,81 @@ class AgentController(
     }
 
     /**
-     * Keeps the prefix (system prompt + first task description) stable so the
-     * native KV cache can be reused, compacts older observations, then drops
-     * the oldest turns and finally trims the newest observation from the tail
-     * when the context window is small.
+     * Keeps the system prompt and original task fixed, compacts old interaction
+     * history only when the prompt exceeds its budget, and persists that summary
+     * so later turns do not repeatedly invalidate the native KV-cache prefix.
+     * Only the newest observation is trimmed as a final fallback.
      */
     private suspend fun fitConversationForPrimary(
-        full: List<ChatMessage>,
+        full: MutableList<ChatMessage>,
         engine: LlamaEngine,
         nCtx: Int,
         replyTokens: Int,
     ): List<ChatMessage> {
-        val limit = (nCtx - replyTokens).coerceAtLeast(256)
-        val current = full.toMutableList()
+        // Keep a small safety margin for chat-template tokens and avoid running
+        // every turn right against the context boundary.
+        val limit = (nCtx - replyTokens - 96).coerceAtLeast(256)
         suspend fun tokens(list: List<ChatMessage>): Int = engine.promptTokenCount(list)
-        if (tokens(current) <= limit) return current
 
-        // Stage 1: compact older observations, oldest first.
-        for (i in 2 until current.lastIndex) {
-            if (current[i].role != "user") continue
-            val original = current[i].content
-            val compacted = AgentPrompts.compactObservation(original)
-            if (compacted.length + 20 < original.length) {
-                current[i] = ChatMessage("user", compacted)
-                if (tokens(current) <= limit) return current
+        var promptTokens = tokens(full)
+        if (promptTokens <= limit) return full
+
+        val beforeCount = full.size
+        val compacted = AgentPrompts.compactConversationHistory(
+            full,
+            keepRecentMessages = 4,
+            maxSummaryChars = 900,
+        )
+        if (compacted != full) {
+            full.clear()
+            full.addAll(compacted)
+            promptTokens = tokens(full)
+            Log.i(
+                TAG,
+                "prompt_history_compacted oldMessages=$beforeCount newMessages=${full.size} " +
+                    "summaryChars=${full.getOrNull(2)?.content?.length ?: 0} promptTokens=$promptTokens limit=$limit",
+            )
+        }
+
+        // If the compacted summary is still too large, shrink only that summary.
+        // It is persisted in the conversation so the prefix stays stable later.
+        if (promptTokens > limit && full.size > 2 &&
+            full[2].content.startsWith("【较早步骤摘要】")
+        ) {
+            var summary = full[2].content
+            while (promptTokens > limit && summary.length > 120) {
+                summary = summary.take((summary.length * 0.65f).toInt().coerceAtLeast(120)).trimEnd() + "…"
+                full[2] = ChatMessage("user", summary)
+                promptTokens = tokens(full)
             }
         }
 
-        // Stage 2: drop the oldest (assistant, observation) pair, keeping the
-        // system prompt, the original task and the newest messages.
-        while (current.size > 5) {
-            val removeEnd = minOf(4, current.lastIndex)
-            if (removeEnd <= 2) break
-            current.subList(2, removeEnd).clear()
-            if (tokens(current) <= limit) return current
-        }
-
-        // Stage 3: trim the current observation from its tail.
-        while (true) {
-            val t = tokens(current)
-            if (t <= limit) return current
-            val lastIndex = current.lastIndex
-            if (lastIndex < 1) break
-            val last = current[lastIndex].content
+        // Finally trim only the newest observation. Older messages are left
+        // untouched, preventing a fresh cache-prefix break on every turn.
+        while (promptTokens > limit) {
+            val lastIndex = full.lastIndex
+            if (lastIndex < 1 || full[lastIndex].role != "user") break
+            val last = full[lastIndex].content
             if (last.length <= 240) break
-            val cut = (last.length * 0.78).toInt().coerceAtLeast(200)
+            val cut = (last.length * 0.78f).toInt().coerceAtLeast(200)
             val shortened = last.take(cut).substringBeforeLast('\n').trimEnd() +
                 "\n（界面元素过多，为适配上下文已省略后半部分）"
             if (shortened.length >= last.length) break
-            current[lastIndex] = ChatMessage("user", shortened)
+            full[lastIndex] = ChatMessage("user", shortened)
+            promptTokens = tokens(full)
         }
 
-        val finalTokens = tokens(current)
-        if (finalTokens > limit) {
+        if (promptTokens > limit) {
             throw ModelException(
-                "主模型上下文空间不足：提示词约 $finalTokens tokens，上下文上限 $nCtx（还需为回复预留 $replyTokens）。" +
+                "主模型上下文空间不足：提示词约 $promptTokens tokens，上下文上限 $nCtx（还需为回复预留 $replyTokens）。" +
                     "请在设置中把主模型上下文提高到 4096 或更高。",
             )
         }
-        return current
+        Log.d(
+            TAG,
+            "prompt_fit promptTokens=$promptTokens limit=$limit messages=${full.size}",
+        )
+        return full
     }
 
     private fun previewThought(raw: String): String {
@@ -899,7 +1168,11 @@ class AgentController(
                 val el = target ?: return ActionResult(false, "输入框不存在")
                 val text = args.rawString("text").orEmpty()
                 val submit = args.boolOrNull("submit") ?: false
-                service.typeInto(el, snapshot.nodesById[el.id], text, submit)
+                if (snapshot.visualMode) {
+                    service.typeAtCoordinates(el.cx, el.cy, text, submit)
+                } else {
+                    service.typeInto(el, snapshot.nodesById[el.id], text, submit)
+                }
             }
 
             ActionType.SWIPE -> {
@@ -983,13 +1256,206 @@ class AgentController(
         ActionResult(false, "没有应用可以打开该链接：${t.message ?: "未知错误"}")
     }
 
+    private suspend fun captureObservation(
+        service: AgentAccessibilityService,
+        visualMode: Boolean,
+        goal: String,
+        visionHint: String? = null,
+    ): ScreenSnapshot {
+        if (!visualMode) return service.captureScreen()
+        updateLive { it.copy(headline = "正在截图并识别屏幕…") }
+        val metadata = service.currentScreenMetadata()
+        // Qwen3-VL does not need the phone's full native resolution for UI controls.
+        // Keep the original display dimensions for coordinate remapping after parsing.
+        val visionMaxDimension = 1024
+        val visionScale = minOf(
+            1f,
+            visionMaxDimension.toFloat() / maxOf(metadata.width, metadata.height).toFloat(),
+        )
+        val visionWidth = (metadata.width * visionScale).toInt().coerceAtLeast(1)
+        val visionHeight = (metadata.height * visionScale).toInt().coerceAtLeast(1)
+        val screenshotStart = SystemClock.elapsedRealtime()
+        val jpeg = service.captureScreenshotJpeg(maxDimension = visionMaxDimension, quality = 82)
+        Log.d(
+            TAG,
+            "screenshot_captured original=${metadata.width}x${metadata.height} " +
+                "vision=${visionWidth}x${visionHeight} bytes=${jpeg.size} " +
+                "elapsedMs=${SystemClock.elapsedRealtime() - screenshotStart}",
+        )
+        val visionMessages = listOf(
+            ChatMessage(
+                "system",
+                """
+                你是手机屏幕视觉识别器。只根据输入截图识别当前可见内容，不要执行操作，也不要猜测屏幕外的信息。
+                截图像素尺寸：${visionWidth} x ${visionHeight}。
+                只输出一个完整 JSON 对象，不要 Markdown、代码围栏、注释或解释文字。
+                固定格式：
+                {"screen_summary":"页面简述","elements":[{"id":0,"role":"按钮","text":"控件文字","cx":120,"cy":240,"clickable":true}],"visible_texts":["关键文字"],"has_scrollable":false}
+                必须先输出 elements，再输出 visible_texts，不能把文字列表放在控件列表之前。
+                最多 8 个元素、4 条文字。优先识别真实可操作控件；没有可确认坐标的控件时 elements 才返回空数组，不得猜测。
+                坐标是当前缩放截图的整数像素中心点，cx/cy 必须是数字。字段只使用示例中的名称；id 从 0 连续递增。每个元素只保留必要字段。
+                """.trimIndent(),
+            ),
+            ChatMessage(
+                "user",
+                buildString {
+                    append("当前任务：").append(goal.take(500)).append('\n')
+                    if (!visionHint.isNullOrBlank()) {
+                        append("主模型给视觉模型的定向识别提示：")
+                            .append(visionHint.take(180)).append('\n')
+                    } else {
+                        append("当前为首次观察，请根据用户任务识别最可能推进任务的入口和控件。\n")
+                    }
+                    append("只返回与任务/提示相关的元素，给出像素中心坐标。")
+                },
+            ),
+        )
+        val visionStart = SystemClock.elapsedRealtime()
+        var rawVision = models.vision.generate(
+            messages = visionMessages,
+            imageJpeg = jpeg,
+            config = GenerationConfig(maxTokens = 320, temperature = 0f, topP = 1f),
+        )
+        var inferenceMs = SystemClock.elapsedRealtime() - visionStart
+        var visual = try {
+            VisionObservationParser.parse(rawVision, visionWidth, visionHeight, maxElements = 8)
+        } catch (firstError: Throwable) {
+            // A vision model can occasionally answer in prose or stop before it
+            // emits the opening JSON object. Retry once with a shorter, explicit
+            // JSON-only request on the same frame instead of failing the whole task.
+            val preview = rawVision.take(220).replace("\\n", " ").replace("\\r", " ")
+            Log.w(
+                TAG,
+                "vision_parse_retry reason=invalid_json outputChars=${rawVision.length} " +
+                    "error=${firstError.message ?: "unknown"} preview=${preview}",
+            )
+            val retryMessages = listOf(
+                ChatMessage(
+                    "system",
+                    """你是屏幕识别器。只输出一个合法 JSON 对象，不要解释、Markdown 或代码围栏。
+                    格式：{"screen_summary":"页面简述","elements":[{"id":0,"role":"按钮","text":"文字","cx":100,"cy":100,"clickable":true}],"visible_texts":[],"has_scrollable":false}
+                    必须先输出 elements，再输出 visible_texts。最多 6 个元素和 4 条文字。cx/cy 必须是截图像素整数；没有可确认坐标的控件才返回空数组。""".trimIndent(),
+                ),
+                ChatMessage(
+                    "user",
+                    "请重新识别这张手机截图。任务：${goal.take(240)}。重点：${visionHint?.take(120).orEmpty()}。只返回完整 JSON。",
+                ),
+            )
+            val retryStart = SystemClock.elapsedRealtime()
+            rawVision = models.vision.generate(
+                messages = retryMessages,
+                imageJpeg = jpeg,
+                config = GenerationConfig(maxTokens = 320, temperature = 0f, topP = 1f),
+            )
+            inferenceMs += SystemClock.elapsedRealtime() - retryStart
+            try {
+                VisionObservationParser.parse(rawVision, visionWidth, visionHeight, maxElements = 8)
+            } catch (retryError: Throwable) {
+                val retryPreview = rawVision.take(220).replace("\\n", " ").replace("\\r", " ")
+                Log.e(
+                    TAG,
+                    "vision_parse_failed outputChars=${rawVision.length} " +
+                        "error=${retryError.message ?: "unknown"} preview=${retryPreview}",
+                )
+                throw ModelException(
+                    "视觉模型重试后仍无法解析 JSON：${retryError.message ?: "格式错误"}；输出：${retryPreview}",
+                )
+            }
+        }
+        // A missing coordinate-bearing control must not leave the agent blind. Retry once
+        // on the same frame with a compact general scan, and only then report an empty screen.
+        if (visual.elements.isEmpty()) {
+            Log.w(TAG, "vision_fallback reason=missing_coordinate_controls focused=${!visionHint.isNullOrBlank()} hintChars=${visionHint?.length ?: 0}")
+            val fallbackStart = SystemClock.elapsedRealtime()
+            val fallbackMessages = visionMessages.dropLast(1) + ChatMessage(
+                "user",
+                "首次或定向识别没有返回带坐标的控件（即使已经识别到文字也需要继续寻找控件）。请重新检查整张截图，先输出最多 8 个最明显、真实可见的可操作控件及其像素中心坐标，再输出最多 4 条关键文字。不要猜测坐标。任务：${goal.take(300)}",
+            )
+            rawVision = models.vision.generate(
+                messages = fallbackMessages,
+                imageJpeg = jpeg,
+                config = GenerationConfig(maxTokens = 256, temperature = 0f, topP = 1f),
+            )
+            inferenceMs += SystemClock.elapsedRealtime() - fallbackStart
+            visual = try {
+                VisionObservationParser.parse(rawVision, visionWidth, visionHeight, maxElements = 16)
+            } catch (t: Throwable) {
+                throw ModelException("视觉模型备用识别输出无法解析：${t.message ?: "JSON 格式错误"}")
+            }
+        }
+        val mappedElements = visual.elements.map { element ->
+            element.copy(
+                cx = (element.cx.toLong() * metadata.width / visionWidth).toInt()
+                    .coerceIn(0, metadata.width - 1),
+                cy = (element.cy.toLong() * metadata.height / visionHeight).toInt()
+                    .coerceIn(0, metadata.height - 1),
+            )
+        }
+        Log.i(
+            TAG,
+            "vision_inference elapsedMs=$inferenceMs promptChars=${visionMessages.sumOf { it.content.length }} " +
+                "outputChars=${rawVision.length} elements=${mappedElements.size} " +
+                    "hintChars=${visionHint?.length ?: 0} focused=${!visionHint.isNullOrBlank()}",
+        )
+        return metadata.copy(
+            elements = mappedElements,
+            visibleTexts = visual.visibleTexts,
+            hasScrollable = visual.hasScrollable,
+            truncated = visual.elements.size >= 8,
+            visualMode = true,
+            visualSummary = visual.summary,
+            visualFrameHash = jpeg.contentHashCode(),
+        )
+    }
+
+    /** Uses shorter initial settling delays for quick gestures; stability polling remains enabled. */
+    private fun observationDelayFor(action: ActionType, configuredDelayMs: Int): Int = when (action) {
+        ActionType.TAP,
+        ActionType.LONG_PRESS,
+        ActionType.TYPE,
+        ActionType.TAP_XY,
+        ActionType.BACK,
+        ActionType.HOME,
+        ActionType.RECENTS,
+        ActionType.NOTIFICATIONS -> configuredDelayMs.coerceAtMost(450)
+
+        ActionType.SWIPE -> configuredDelayMs.coerceAtMost(600)
+        else -> configuredDelayMs
+    }
+
     /**
      * Waits at least [minWaitMs], then polls the screen until two consecutive
      * captures are identical (or [STABLE_MAX_WAIT_MS] elapses). Returns the
      * last snapshot so the caller can compare signatures.
      */
-    private suspend fun awaitScreenStable(service: AgentAccessibilityService, minWaitMs: Int): ScreenSnapshot {
+    private suspend fun awaitScreenStable(
+        service: AgentAccessibilityService,
+        minWaitMs: Int,
+        previous: ScreenSnapshot,
+    ): ScreenSnapshot {
         delay(minWaitMs.coerceIn(250, 2500).toLong())
+        if (previous.visualMode) {
+            var last = previous
+            var previousHash = previous.visualFrameHash
+            val start = SystemClock.elapsedRealtime()
+            while (SystemClock.elapsedRealtime() - start < STABLE_MAX_WAIT_MS) {
+                delay(280L)
+                val frame = service.captureScreenshotJpeg(maxDimension = 1024, quality = 82)
+                val nextHash = frame.contentHashCode()
+                val metadata = service.currentScreenMetadata()
+                val next = previous.copy(
+                    packageName = metadata.packageName,
+                    appLabel = metadata.appLabel,
+                    isSelf = metadata.isSelf,
+                    visualFrameHash = nextHash,
+                )
+                if (nextHash == previousHash && next.packageName == last.packageName) return next
+                previousHash = nextHash
+                last = next
+            }
+            return last
+        }
+
         var prev = service.captureScreen()
         val start = SystemClock.elapsedRealtime()
         while (SystemClock.elapsedRealtime() - start < STABLE_MAX_WAIT_MS) {
@@ -1022,6 +1488,7 @@ class AgentController(
             goal = prev.goal,
             tokensPerSecond = prev.tokensPerSecond,
         )
+        Log.i(TAG, "task_stopped step=${prev.step}")
         timeline.add(
             TimelineItem(
                 kind = TimelineKind.NOTICE,
@@ -1040,6 +1507,7 @@ class AgentController(
             is OutOfMemoryError -> "内存不足，请降低上下文长度、关闭其他应用，或换用更小的模型"
             else -> t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
         }
+        Log.e(TAG, "task_failed step=${_live.value.step} type=${t.javaClass.simpleName} message=${message.take(160)}", t)
         finishWithError("任务中止", message, _live.value.step)
     }
 
@@ -1091,8 +1559,8 @@ class AgentController(
 
     private companion object {
         const val TAG = "JericaAgent"
-        const val DISTILL_THRESHOLD = 20
         const val MAX_FINISH_REJECTIONS = 2
+        const val MAX_INVALID_TARGET_STREAK = 2
         const val STABLE_MAX_WAIT_MS = 2600L
 
         val SELF_BLOCKED_ACTIONS = setOf(
