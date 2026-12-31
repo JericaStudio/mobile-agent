@@ -161,7 +161,7 @@ object LlamaRuntime {
             // Temporary diagnostic: test whether the app process can load and enumerate
             // the system_ext OpenCL runtime. This does not enable OpenCL inference.
             runCatching { LlamaNative.nativeOpenClProbe() }
-                .onSuccess { android.util.Log.i("JericaLlama", "OPENCL_RUNTIME_PROBE\\n$it") }
+                .onSuccess { android.util.Log.i("JericaLlama", "OPENCL_RUNTIME_PROBE\n$it") }
                 .onFailure { android.util.Log.e("JericaLlama", "OPENCL_RUNTIME_PROBE failed", it) }
             initialised = true
         }
