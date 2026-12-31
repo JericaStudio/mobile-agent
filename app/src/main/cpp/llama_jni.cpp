@@ -245,6 +245,10 @@ Java_com_jerica_agent_model_LlamaNative_nativeBackendInit(JNIEnv *, jobject) {
 
 JNIEXPORT jboolean JNICALL
 Java_com_jerica_agent_model_LlamaNative_nativeGpuAvailable(JNIEnv *, jobject) {
+    if (!g_backend_initialized.load(std::memory_order_acquire)) {
+        LOGW("llama backend is not initialised; GPU inference is disabled");
+        return JNI_FALSE;
+    }
     try {
         const size_t count = ggml_backend_dev_count();
         for (size_t i = 0; i < count; ++i) {
@@ -644,7 +648,28 @@ Java_com_jerica_agent_model_LlamaNative_nativeGenerate(
     for (int i = 0; i < max_new; ++i) {
         if (session->cancel.load(std::memory_order_relaxed)) break;
 
-        llama_token id = llama_sampler_sample(chain, session->ctx, -1);
+        llama_token id;
+        try {
+            id = llama_sampler_sample(chain, session->ctx, -1);
+        } catch (const std::exception & e) {
+            LOGE("nativeGenerate: backend exception while sampling token: %s", e.what());
+            if (chain != nullptr) llama_sampler_free(chain);
+            if (callback_cls != nullptr) env->DeleteLocalRef(callback_cls);
+            llama_memory_clear(mem, true);
+            session->cached_prompt.clear();
+            session->cancel.store(false, std::memory_order_relaxed);
+            throw_illegal_state(env, std::string("采样 Token 时 GPU/后端异常：") + e.what());
+            return nullptr;
+        } catch (...) {
+            LOGE("nativeGenerate: unknown backend exception while sampling token");
+            if (chain != nullptr) llama_sampler_free(chain);
+            if (callback_cls != nullptr) env->DeleteLocalRef(callback_cls);
+            llama_memory_clear(mem, true);
+            session->cached_prompt.clear();
+            session->cancel.store(false, std::memory_order_relaxed);
+            throw_illegal_state(env, "采样 Token 时发生未知 GPU/后端异常");
+            return nullptr;
+        }
         if (llama_vocab_is_eog(session->vocab, id)) break;
         llama_sampler_accept(chain, id);
         ++generated_tokens;
@@ -1098,7 +1123,26 @@ Java_com_jerica_agent_model_VisionNative_nativeGenerate(
     const auto decode_start = std::chrono::steady_clock::now();
     for (int i = 0; i < remaining; ++i) {
         if (session->cancel.load(std::memory_order_relaxed)) break;
-        const llama_token token = llama_sampler_sample(sampler, session->ctx, -1);
+        llama_token token;
+        try {
+            token = llama_sampler_sample(sampler, session->ctx, -1);
+        } catch (const std::exception & e) {
+            LOGE("VisionNative.nativeGenerate: backend exception while sampling token: %s", e.what());
+            if (sampler != nullptr) llama_sampler_free(sampler);
+            if (callback_cls != nullptr) env->DeleteLocalRef(callback_cls);
+            llama_memory_clear(llama_get_memory(session->ctx), true);
+            session->cancel.store(false, std::memory_order_relaxed);
+            throw_illegal_state(env, std::string("视觉采样 Token 时 GPU/后端异常：") + e.what());
+            return nullptr;
+        } catch (...) {
+            LOGE("VisionNative.nativeGenerate: unknown backend exception while sampling token");
+            if (sampler != nullptr) llama_sampler_free(sampler);
+            if (callback_cls != nullptr) env->DeleteLocalRef(callback_cls);
+            llama_memory_clear(llama_get_memory(session->ctx), true);
+            session->cancel.store(false, std::memory_order_relaxed);
+            throw_illegal_state(env, "视觉采样 Token 时发生未知 GPU/后端异常");
+            return nullptr;
+        }
         if (llama_vocab_is_eog(session->vocab, token)) break;
         llama_sampler_accept(sampler, token);
         ++generated;
