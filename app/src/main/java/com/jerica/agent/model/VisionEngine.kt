@@ -17,7 +17,6 @@ class VisionEngine {
     @Volatile private var handle: Long = 0L
     private var loadedModelPath: String? = null
     private var loadedMmprojPath: String? = null
-    private var loadedGpuRequested: Boolean = false
 
     suspend fun load(
         modelPath: String,
@@ -32,53 +31,24 @@ class VisionEngine {
         require(model.isFile && model.length() > 0L) { "视觉语言模型文件不存在或为空" }
         require(mmproj.isFile && mmproj.length() > 0L) { "mmproj 文件不存在或为空" }
         if (handle != 0L && loadedModelPath == model.absolutePath &&
-            loadedMmprojPath == mmproj.absolutePath && loadedGpuRequested == useGpu
+            loadedMmprojPath == mmproj.absolutePath
         ) return@withLock
 
         freeLocked()
         LlamaRuntime.ensureBackend()
-        val gpuAvailable = if (useGpu) LlamaNative.nativeGpuAvailable() else false
-        val gpuLayers = if (gpuAvailable) -1 else 0
-        android.util.Log.i(
-            "JericaLlama",
-            "vision_gpu_config requested=$useGpu backendAvailable=$gpuAvailable gpuLayers=$gpuLayers",
-        )
-        if (useGpu && !gpuAvailable) {
-            android.util.Log.w(
-                "JericaLlama",
-                "Vision GPU requested but no GPU backend device is registered; vision will use CPU",
-            )
-        }
         val loaded = withContext(Dispatchers.IO + NonCancellable) {
-            val h = try {
-                VisionNative.nativeLoad(
-                    modelPath = model.absolutePath,
-                    mmprojPath = mmproj.absolutePath,
-                    nCtx = nCtx.coerceIn(1024, 8192),
-                    nThreads = nThreads.coerceIn(1, 8),
-                    nBatch = nBatch.coerceIn(32, 1024),
-                    nGpuLayers = gpuLayers,
-                )
-            } catch (gpuError: Throwable) {
-                if (gpuLayers == 0) throw gpuError
-                android.util.Log.w(
-                    "JericaLlama",
-                    "GPU vision load failed; retrying vision model on CPU: ${gpuError.message}",
-                )
-                VisionNative.nativeLoad(
-                    modelPath = model.absolutePath,
-                    mmprojPath = mmproj.absolutePath,
-                    nCtx = nCtx.coerceIn(1024, 8192),
-                    nThreads = nThreads.coerceIn(1, 8),
-                    nBatch = nBatch.coerceIn(32, 1024),
-                    nGpuLayers = 0,
-                )
-            }
+            val h = VisionNative.nativeLoad(
+                modelPath = model.absolutePath,
+                mmprojPath = mmproj.absolutePath,
+                nCtx = nCtx.coerceIn(1024, 8192),
+                nThreads = nThreads.coerceIn(1, 8),
+                nBatch = nBatch.coerceIn(32, 1024),
+                nGpuLayers = 0,
+            )
             if (h != 0L) {
                 handle = h
                 loadedModelPath = model.absolutePath
                 loadedMmprojPath = mmproj.absolutePath
-                loadedGpuRequested = useGpu
             }
             h
         }
@@ -124,7 +94,6 @@ class VisionEngine {
         handle = 0L
         loadedModelPath = null
         loadedMmprojPath = null
-        loadedGpuRequested = false
         if (old != 0L) withContext(Dispatchers.IO + NonCancellable) { runCatching { VisionNative.nativeFree(old) } }
     }
 }
