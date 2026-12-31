@@ -91,4 +91,4 @@ add_subdirectory(llama.cpp)
 
 add_library(jerica_llama SHARED llama_jni.cpp)
 target_compile_options(jerica_llama PRIVATE -O3 -fexceptions -frtti)
-target_link_libraries(jerica_llama PRIVATE llama mtmd android log)
+target_link_libraries(jerica_llama PRIVATE llama mtmd android log ${CMAKE_DL_LIBS})
