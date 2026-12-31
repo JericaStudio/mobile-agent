@@ -771,12 +771,8 @@ Java_com_jerica_agent_model_VisionNative_nativeLoad(
         return 0;
     }
 
-    if (!g_backend_initialized.exchange(true)) {
-        llama_log_set(android_log_callback, nullptr);
-        llama_backend_init();
-        LOGI("llama.cpp backend initialised: %s", llama_print_system_info());
-    }
-
+    // Backend initialization is shared with text sessions and is performed
+    // by LlamaRuntime.ensureBackend() before this JNI entry point.
     auto session = std::make_unique<JericaVisionSession>();
     session->n_threads = std::max(1, static_cast<int>(n_threads));
     session->n_batch = std::max(32, std::min(static_cast<int>(n_batch), static_cast<int>(n_ctx)));
