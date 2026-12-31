@@ -253,7 +253,6 @@ Java_com_jerica_agent_model_LlamaNative_nativeLoadModel(
         jint n_ctx,
         jint n_threads,
         jint n_batch,
-        jint n_gpu_layers,
         jboolean use_mmap,
         jboolean use_mlock) {
     const std::string path = jstring_to_utf8(env, jpath);
@@ -263,7 +262,6 @@ Java_com_jerica_agent_model_LlamaNative_nativeLoadModel(
     session->n_batch = std::max(32, std::min(static_cast<int>(n_batch), session->n_ctx));
 
     llama_model_params model_params = llama_model_default_params();
-    model_params.n_gpu_layers = 0;
     model_params.load_mode = use_mmap == JNI_TRUE
             ? (use_mlock == JNI_TRUE ? LLAMA_LOAD_MODE_MMAP_MLOCK : LLAMA_LOAD_MODE_MMAP)
             : (use_mlock == JNI_TRUE ? LLAMA_LOAD_MODE_MLOCK : LLAMA_LOAD_MODE_NONE);
@@ -761,7 +759,7 @@ JNIEXPORT jlong JNICALL
 Java_com_jerica_agent_model_VisionNative_nativeLoad(
         JNIEnv * env, jobject,
         jstring jmodel_path, jstring jmmproj_path,
-        jint n_ctx, jint n_threads, jint n_batch, jint n_gpu_layers) {
+        jint n_ctx, jint n_threads, jint n_batch) {
     const std::string model_path = jstring_to_utf8(env, jmodel_path);
     const std::string mmproj_path = jstring_to_utf8(env, jmmproj_path);
     if (model_path.empty() || mmproj_path.empty()) {
