@@ -1362,12 +1362,12 @@ class AgentController(
         }
         // A focused miss must not leave the agent blind. Retry once on the same
         // frame with a compact general scan, and only then report an empty screen.
-        if (!visionHint.isNullOrBlank() && visual.elements.isEmpty()) {
-            Log.w(TAG, "vision_fallback reason=empty_focused_result hintChars=${visionHint.length}")
+        if (visual.elements.isEmpty()) {
+            Log.w(TAG, "vision_fallback reason=missing_coordinate_controls focused=${!visionHint.isNullOrBlank()} hintChars=${visionHint?.length ?: 0}")
             val fallbackStart = SystemClock.elapsedRealtime()
             val fallbackMessages = visionMessages.dropLast(1) + ChatMessage(
                 "user",
-                "定向识别没有返回带坐标的控件（即使已经识别到文字也需要继续寻找控件）。请重新检查整张截图，先输出最多 8 个最明显、真实可见的可操作控件及其像素中心坐标，再输出最多 4 条关键文字。不要猜测坐标。任务：${goal.take(300)}",
+                "首次或定向识别没有返回带坐标的控件（即使已经识别到文字也需要继续寻找控件）。请重新检查整张截图，先输出最多 8 个最明显、真实可见的可操作控件及其像素中心坐标，再输出最多 4 条关键文字。不要猜测坐标。任务：${goal.take(300)}",
             )
             rawVision = models.vision.generate(
                 messages = fallbackMessages,
