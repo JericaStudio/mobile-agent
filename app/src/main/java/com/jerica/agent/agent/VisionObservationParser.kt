@@ -6,8 +6,10 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
+import kotlin.math.roundToInt
 
 data class VisionScreenObservation(
     val summary: String,
@@ -41,11 +43,36 @@ object VisionObservationParser {
             if (elements.size >= maxElements) break
             val item = value as? JsonObject ?: continue
             val center = item["center"] as? JsonObject
-            val cx = item.int("center_x", "centerX", "cx", "x")
-                ?: center?.int("x")
+            val centerArray = item.array("center", "center_xy", "position", "point", "coordinates")
+            val bounds = item["bbox"] as? JsonObject ?: item["bounds"] as? JsonObject
+            val boundsArray = item.array("bbox", "bounding_box", "box", "bounds", "bbox_2d")
+            val cx = item.number("center_x", "centerX", "cx", "x", "x_center")
+                ?: center?.number("x")
+                ?: centerArray?.numberAt(0)
+                ?: bounds?.let { box ->
+                    val left = box.number("left", "x1", "x_min")
+                    val right = box.number("right", "x2", "x_max")
+                    if (left != null && right != null) ((left + right) / 2.0).roundToInt() else null
+                }
+                ?: boundsArray?.let { box ->
+                    val left = box.numberAt(0)
+                    val right = box.numberAt(2)
+                    if (left != null && right != null) ((left + right) / 2.0).roundToInt() else null
+                }
                 ?: continue
-            val cy = item.int("center_y", "centerY", "cy", "y")
-                ?: center?.int("y")
+            val cy = item.number("center_y", "centerY", "cy", "y", "y_center")
+                ?: center?.number("y")
+                ?: centerArray?.numberAt(1)
+                ?: bounds?.let { box ->
+                    val top = box.number("top", "y1", "y_min")
+                    val bottom = box.number("bottom", "y2", "y_max")
+                    if (top != null && bottom != null) ((top + bottom) / 2.0).roundToInt() else null
+                }
+                ?: boundsArray?.let { box ->
+                    val top = box.numberAt(1)
+                    val bottom = box.numberAt(3)
+                    if (top != null && bottom != null) ((top + bottom) / 2.0).roundToInt() else null
+                }
                 ?: continue
             if (cx !in 0 until width || cy !in 0 until height) continue
             var id = item.int("id", "index") ?: index
@@ -158,6 +185,22 @@ object VisionObservationParser {
 
     private fun JsonObject.int(vararg keys: String): Int? =
         keys.firstNotNullOfOrNull { key -> (this[key] as? JsonPrimitive)?.intOrNull }
+
+    private fun JsonObject.number(vararg keys: String): Int? =
+        keys.firstNotNullOfOrNull { key ->
+            (this[key] as? JsonPrimitive)?.let { primitive ->
+                primitive.intOrNull ?: primitive.doubleOrNull
+                    ?.takeIf { it.isFinite() }
+                    ?.roundToInt()
+            }
+        }
+
+    private fun JsonArray.numberAt(index: Int): Int? =
+        (getOrNull(index) as? JsonPrimitive)?.let { primitive ->
+            primitive.intOrNull ?: primitive.doubleOrNull
+                ?.takeIf { it.isFinite() }
+                ?.roundToInt()
+        }
 
     private fun JsonObject.bool(vararg keys: String): Boolean? =
         keys.firstNotNullOfOrNull { key -> (this[key] as? JsonPrimitive)?.booleanOrNull }
