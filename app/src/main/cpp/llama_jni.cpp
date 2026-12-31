@@ -226,31 +226,46 @@ extern "C" {
 
 JNIEXPORT void JNICALL
 Java_com_jerica_agent_model_LlamaNative_nativeBackendInit(JNIEnv *, jobject) {
-    if (!g_backend_initialized.exchange(true)) {
+    if (g_backend_initialized.load(std::memory_order_acquire)) return;
+    try {
         llama_log_set(android_log_callback, nullptr);
         llama_backend_init();
+        g_backend_initialized.store(true, std::memory_order_release);
         LOGI("llama.cpp backend initialised: %s", llama_print_system_info());
         log_backend_devices();
+    } catch (const std::exception & e) {
+        g_backend_initialized.store(false, std::memory_order_release);
+        LOGE("nativeBackendInit: backend exception: %s", e.what());
+        // Keep the app alive; nativeGpuAvailable() will select the CPU path.
+    } catch (...) {
+        g_backend_initialized.store(false, std::memory_order_release);
+        LOGE("nativeBackendInit: unknown backend exception; CPU path will be used");
     }
 }
 
 JNIEXPORT jboolean JNICALL
 Java_com_jerica_agent_model_LlamaNative_nativeGpuAvailable(JNIEnv *, jobject) {
-    const size_t count = ggml_backend_dev_count();
-    for (size_t i = 0; i < count; ++i) {
-        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
-        if (dev == nullptr) continue;
-        const auto type = ggml_backend_dev_type(dev);
-        // Adreno is an integrated SoC GPU; backends may classify it as IGPU.
-        if (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
-            LOGI("GPU backend device available: %s type=%d description=%s",
-                 ggml_backend_dev_name(dev),
-                 static_cast<int>(type),
-                 ggml_backend_dev_description(dev));
-            return JNI_TRUE;
+    try {
+        const size_t count = ggml_backend_dev_count();
+        for (size_t i = 0; i < count; ++i) {
+            ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+            if (dev == nullptr) continue;
+            const auto type = ggml_backend_dev_type(dev);
+            // Adreno is an integrated SoC GPU; backends may classify it as IGPU.
+            if (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+                LOGI("GPU backend device available: %s type=%d description=%s",
+                     ggml_backend_dev_name(dev),
+                     static_cast<int>(type),
+                     ggml_backend_dev_description(dev));
+                return JNI_TRUE;
+            }
         }
+    } catch (const std::exception & e) {
+        LOGE("nativeGpuAvailable: backend enumeration failed: %s; using CPU", e.what());
+    } catch (...) {
+        LOGE("nativeGpuAvailable: unknown backend enumeration failure; using CPU");
     }
-    LOGW("No GPU backend device registered; CPU inference will be used");
+    LOGW("No usable GPU backend device registered; CPU inference will be used");
     return JNI_FALSE;
 }
 
