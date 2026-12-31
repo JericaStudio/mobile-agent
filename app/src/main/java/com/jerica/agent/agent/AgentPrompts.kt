@@ -228,7 +228,7 @@ object AgentPrompts {
 - wait: 等待页面或动画加载。args: {"ms": 1000}
 - open_app: 打开手机上的其他应用。args: {"name": "应用名"}，也可用 {"package": "包名"}
 - open_url: 用浏览器或对应应用打开网页。args: {"url": "https://..."}
-- tap_xy: 点击屏幕坐标，仅在目标没有可点击的元素编号时使用。args: {"x": 540, "y": 1200}
+- tap_xy: 点击屏幕坐标。只有当前观察明确提供了目标坐标、且没有对应元素编号时才可使用；禁止根据文字描述猜坐标。args: {"x": 540, "y": 1200}
 - ask_user: 信息不足、需要用户选择，或需要用户亲自接管（验证码、密码、人脸识别等）时询问用户。args: {"question": "问题"}
 - finish: 任务完成或确认无法完成时结束，并向用户报告结果。args: {"summary": "给用户的最终答复"}
 
@@ -246,7 +246,7 @@ object AgentPrompts {
 11. 元素后的（状态）表示不可用、已勾选、未勾选、已选中、输入中或聚焦；[属性] 表示可点击、可输入、可滚动、可长按或可勾选。需要查看当前屏幕外的内容时，在 [可滚动] 区域上用 swipe 滑动，不要假设看不到的内容。
 12. 严格遵守用户目标的范围。用户只要求打开应用或进入指定页面时，一旦当前屏幕明确显示目标页面（结合应用名称、页面标题和界面元素判断），立即输出 finish；不得继续点击目标页面内的签到、领取奖励、浇水、施肥、做任务、广告或其他功能，也不得把“进入页面”扩展成“完成页面内所有活动”。
 13. 每次准备 tap、long_press、swipe 或其他操作前，先检查：这个动作是否仍然是到达用户目标所必需的？如果目标已经到达，必须 finish；如果页面只是加载中，可以 wait 后重新观察，不要连续盲目点击。
-14. 如果当前界面没有任何可读取元素或文字，不得猜测元素编号、坐标或执行 tap、long_press、type、tap_xy；只有观察明确显示可滚动区域时才可 swipe。先 wait 重新观察；仍无法读取时使用 ask_user 请求用户接管，或 finish 如实说明限制。
+14. 如果当前观察没有列出带有效坐标的界面元素，不得猜测元素编号或坐标，也不得执行 tap、long_press、type、tap_xy。即使视觉模型识别到文字，文字本身也不代表按钮或可点击目标。只有观察明确显示可滚动区域时才可 swipe。先 wait 一次重新观察；仍没有带坐标的控件时，使用 ask_user 请求用户接管，或 finish 如实说明限制。
 
 ## 环境
 屏幕尺寸：${width}×${height} 像素（坐标原点在左上角，x 向右，y 向下）。
@@ -262,6 +262,8 @@ object AgentPrompts {
         height: Int,
         elements: List<PromptElement>,
         isSelf: Boolean,
+        visualMode: Boolean = false,
+        visibleTexts: List<String> = emptyList(),
         imeVisible: Boolean = false,
         hasScrollable: Boolean = false,
         feedback: String? = null,
@@ -297,13 +299,30 @@ object AgentPrompts {
             sb.append('\n')
             val shown = if (maxElements != null) elements.take(maxElements) else elements
             if (shown.isEmpty()) {
-                sb.append("界面元素：未发现可操作或可读元素。禁止 tap、long_press、type 和 tap_xy，不得猜测元素编号或坐标；只有明确显示可滚动区域时才可 swipe。可以先 wait 重新观察；仍无信息时应 ask_user 请求用户接管，或 finish 如实说明无法读取页面。\n")
+                if (visualMode) {
+                    sb.append("视觉观察：没有识别出带有效坐标的可操作控件。")
+                    if (visibleTexts.isNotEmpty()) {
+                        sb.append("识别到的可见文字：")
+                            .append(visibleTexts.take(12).joinToString("、") { it.take(48) })
+                            .append("。这些文字没有对应的控件坐标，不能据此推测按钮位置。")
+                    }
+                    sb.append("禁止 tap、long_press、type 和 tap_xy，不得猜测元素编号或坐标；")
+                    if (hasScrollable) sb.append("当前明确存在可滚动区域，可以 swipe；")
+                    sb.append("先 wait 一次重新观察；仍没有带坐标的控件时，使用 ask_user 请求用户接管，或 finish 如实说明限制。\\n")
+                } else {
+                    sb.append("界面元素：未发现可操作或可读元素。禁止 tap、long_press、type 和 tap_xy，不得猜测元素编号或坐标；只有明确显示可滚动区域时才可 swipe。可以先 wait 重新观察；仍无信息时应 ask_user 请求用户接管，或 finish 如实说明无法读取页面。\\n")
+                }
             } else {
-                sb.append("界面元素（格式：[编号] 类型 \"文字\" desc=\"描述\"（状态）[属性] @中心坐标）：\n")
-                shown.forEach { sb.append(formatElement(it)).append('\n') }
+                sb.append("界面元素（格式：[编号] 类型 \\"文字\\" desc=\\"描述\\"（状态）[属性] @中心坐标）：\\n")
+                shown.forEach { sb.append(formatElement(it)).append('\\n') }
                 val omitted = if (shown.size < totalElements) totalElements - shown.size else 0
                 if (omitted > 0 || truncated) {
-                    sb.append("（当前界面共 ").append(totalElements).append(" 个元素，以上展示 ").append(shown.size).append(" 个）\n")
+                    sb.append("（当前界面共 ").append(totalElements).append(" 个元素，以上展示 ").append(shown.size).append(" 个）\\n")
+                }
+                if (visualMode && visibleTexts.isNotEmpty()) {
+                    sb.append("视觉识别文字：")
+                        .append(visibleTexts.take(12).joinToString("、") { it.take(48) })
+                        .append('\\n')
                 }
             }
         }
