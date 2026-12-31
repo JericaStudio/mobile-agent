@@ -82,4 +82,23 @@ class VisionObservationParserTest {
         assertEquals(listOf("搜索"), parsed.visibleTexts)
     }
 
+
+    @Test
+    fun parsesArrayCentersAndDecimalCoordinates() {
+        val parsed = VisionObservationParser.parse(
+            """{"elements":[
+              {"id":0,"role":"按钮","text":"继续","center":[180.4,260.6],"clickable":true},
+              {"id":1,"role":"输入框","text":"搜索","x":300.5,"y":420.2,"editable":true}
+            ]}""",
+            width = 1080,
+            height = 2400,
+        )
+
+        assertEquals(2, parsed.elements.size)
+        assertEquals(180, parsed.elements[0].cx)
+        assertEquals(261, parsed.elements[0].cy)
+        assertEquals(301, parsed.elements[1].cx)
+        assertEquals(420, parsed.elements[1].cy)
+    }
+
 }
