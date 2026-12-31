@@ -86,7 +86,7 @@ class AgentController(
             return
         }
         val settings = settingsStore.settings.value
-        Log.i(TAG, "task_start goalChars=${goal.length} maxSteps=${settings.maxSteps} visual=${settings.visualModeEnabled} gpu=${settings.gpuAcceleration}")
+        Log.i(TAG, "task_start goalChars=${goal.length} maxSteps=${settings.maxSteps} visual=${settings.visualModeEnabled}")
         if (!AgentAccessibilityService.connected.value || AgentAccessibilityService.instance == null) {
             notice(
                 "尚未开启无障碍服务",
@@ -276,7 +276,6 @@ class AgentController(
                 nCtx = 4096,
                 nThreads = if (initialSettings.threads > 0) initialSettings.threads else 4,
                 nBatch = 512,
-                useGpu = initialSettings.gpuAcceleration,
             )
             Log.i(TAG, "model_ready role=vision elapsedMs=${SystemClock.elapsedRealtime() - visionLoadStart}")
         }
