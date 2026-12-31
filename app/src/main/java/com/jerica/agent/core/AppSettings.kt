@@ -27,8 +27,6 @@ data class AppSettings(
     val stepDelayMs: Int = 900,
     val confirmSensitive: Boolean = true,
     val secondaryEnabled: Boolean = true,
-    /** Try to offload model layers to a detected GPU backend; CPU remains the fallback. */
-    val gpuAcceleration: Boolean = false,
     /** Use screenshot + vision model instead of accessibility-node observations. */
     val visualModeEnabled: Boolean = false,
 ) {
@@ -75,7 +73,6 @@ class SettingsStore(context: Context) {
             stepDelayMs = prefs.getInt(KEY_DELAY, defaults.stepDelayMs).coerceIn(300, 3000),
             confirmSensitive = prefs.getBoolean(KEY_CONFIRM_SENSITIVE, defaults.confirmSensitive),
             secondaryEnabled = prefs.getBoolean(KEY_SECONDARY_ENABLED, defaults.secondaryEnabled),
-            gpuAcceleration = prefs.getBoolean(KEY_GPU_ACCELERATION, defaults.gpuAcceleration),
             visualModeEnabled = prefs.getBoolean(KEY_VISUAL_MODE, defaults.visualModeEnabled) &&
                 validPath(prefs.getString(KEY_VISION_PATH, null)) != null &&
                 validPath(prefs.getString(KEY_VISION_MMPROJ_PATH, null)) != null,
@@ -99,7 +96,6 @@ class SettingsStore(context: Context) {
             .putInt(KEY_DELAY, s.stepDelayMs)
             .putBoolean(KEY_CONFIRM_SENSITIVE, s.confirmSensitive)
             .putBoolean(KEY_SECONDARY_ENABLED, s.secondaryEnabled)
-            .putBoolean(KEY_GPU_ACCELERATION, s.gpuAcceleration)
             .putBoolean(KEY_VISUAL_MODE, s.visualModeEnabled)
             .apply()
     }
@@ -121,7 +117,6 @@ class SettingsStore(context: Context) {
         const val KEY_DELAY = "step_delay"
         const val KEY_CONFIRM_SENSITIVE = "confirm_sensitive"
         const val KEY_SECONDARY_ENABLED = "secondary_enabled"
-        const val KEY_GPU_ACCELERATION = "gpu_acceleration"
         const val KEY_VISUAL_MODE = "visual_mode"
     }
 }
